@@ -31,7 +31,9 @@ public struct SyncConfiguration: Sendable {
 ///
 /// Each Mac is both a host and a client. As a host it serves its items to
 /// the account's other Macs through ``RemoteHostService``, which admits any
-/// Mac signed in to the same Apple Account. As a client it keeps a
+/// Mac signed in to the same Apple Account that hasn't been revoked. As a
+/// client it trusts every such Mac in ``TrustedHosts`` — a revoked one stays
+/// distrusted for good, even once its revocation is gone — and keeps a
 /// ``RemoteHostLink`` to every other Mac in the iCloud Keychain registry —
 /// found over Bonjour or at its published addresses, and through a relay
 /// when one is set — and pulls from it whenever it connects, when it says
@@ -184,6 +186,7 @@ public final class SyncController {
     @ObservationIgnored private var node: RemoteNode?
     @ObservationIgnored private var registry: DeviceRegistry?
     @ObservationIgnored private var trustedHosts: TrustedHosts?
+    @ObservationIgnored private var hostService: RemoteHostService?
     @ObservationIgnored private var sessions: [String: PeerSession] = [:]
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var pendingAnnounce: Task<Void, Never>?
@@ -323,6 +326,7 @@ public final class SyncController {
         node = nil
         registry = nil
         trustedHosts = nil
+        hostService = nil
         engine = nil
     }
 
@@ -396,13 +400,23 @@ public final class SyncController {
         let hosts: [DeviceRecord]
         do {
             hosts = try await Self.offMain {
-                let hosts = try registry.records().filter { $0.endpointID != identity.endpointID && $0.canHost && $0.platform == .macOS }
-                try Self.trustAccountMacs(hosts, in: trustedHosts, revocations: registry.revocations())
-                return hosts
+                let macs = try registry.records().filter { $0.endpointID != identity.endpointID && $0.canHost && $0.platform == .macOS }
+                try Self.trustAccountMacs(macs, in: trustedHosts, revocations: registry.revocations())
+                return macs
             }
         } catch {
-            Self.log.error("Couldn't read the device registry: \(error.localizedDescription, privacy: .public)")
+            // Fails whole; the next poll tries again.
+            Self.log.error("Couldn't read the device registry or record trust: \(error.localizedDescription, privacy: .public)")
             return
+        }
+        if let hostService {
+            Task {
+                do {
+                    try await hostService.applyRevocations()
+                } catch {
+                    Self.log.error("Couldn't apply revocations to connected Macs: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
         let ids = Set(hosts.map(\.endpointID))
         for (id, session) in sessions where !ids.contains(id) {
@@ -426,7 +440,7 @@ public final class SyncController {
     /// Distrusts every revoked Mac for good, then trusts each of `hosts`
     /// this Mac hasn't decided about, since every Mac on the account is
     /// trusted. A Mac distrusted once stays distrusted.
-    private nonisolated static func trustAccountMacs(_ hosts: [DeviceRecord], in trustedHosts: TrustedHosts, revocations: [DeviceRevocation]) throws {
+    nonisolated static func trustAccountMacs(_ hosts: [DeviceRecord], in trustedHosts: TrustedHosts, revocations: [DeviceRevocation]) throws {
         try trustedHosts.applyRevocations(revocations)
         for host in hosts where try trustedHosts.decision(for: host.endpointID) == nil {
             try trustedHosts.trust(host)
@@ -547,6 +561,7 @@ public final class SyncController {
             isAcceptingConnections: { true },
             connectionsChanged: { _ in }
         ))
+        hostService = service
         tasks.append(Task { await service.run() })
     }
 

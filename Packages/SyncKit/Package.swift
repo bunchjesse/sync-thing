@@ -25,6 +25,7 @@ let package = Package(
             name: "SyncKitTests",
             dependencies: [
                 "SyncKit",
+                .product(name: "DeviceTunnel", package: "device-tunnel"),
                 .product(name: "Hummingbird", package: "hummingbird"),
             ]
         ),
