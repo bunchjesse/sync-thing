@@ -217,7 +217,9 @@ private struct PeersSection: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(controller.peers) { peer in
-                    PeerRow(peer: peer)
+                    PeerRow(peer: peer) {
+                        Task { await controller.revoke(peerID: peer.id) }
+                    }
                 }
                 HStack {
                     Spacer()
@@ -233,6 +235,8 @@ private struct PeersSection: View {
 /// One of the account's other Macs.
 private struct PeerRow: View {
     let peer: SyncController.PeerState
+    let revoke: () -> Void
+    @State private var isConfirmingRevoke = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -247,6 +251,7 @@ private struct PeerRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
             if peer.isSyncing {
                 ProgressView()
@@ -257,8 +262,27 @@ private struct PeerRow: View {
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
             }
+            Menu {
+                actions
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Options for \(peer.name)")
         }
-        .accessibilityElement(children: .combine)
+        .contextMenu { actions }
+        .confirmationDialog("Revoke “\(peer.name)”?", isPresented: $isConfirmingRevoke) {
+            Button("Revoke", role: .destructive, action: revoke)
+        } message: {
+            Text("Use this if the Mac is lost or stolen. Every Mac on your Apple Account stops syncing with it for good, even if it’s still signed in. This can’t be undone.")
+        }
+    }
+
+    /// The row's actions, in both its menu and its context menu.
+    @ViewBuilder private var actions: some View {
+        Button("Revoke…", role: .destructive) { isConfirmingRevoke = true }
     }
 
     private var statusColor: Color {

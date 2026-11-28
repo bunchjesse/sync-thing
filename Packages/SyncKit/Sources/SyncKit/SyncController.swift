@@ -186,6 +186,7 @@ public final class SyncController {
     @ObservationIgnored private var node: RemoteNode?
     @ObservationIgnored private var registry: DeviceRegistry?
     @ObservationIgnored private var trustedHosts: TrustedHosts?
+    @ObservationIgnored private var approvals: DeviceApprovals?
     @ObservationIgnored private var hostService: RemoteHostService?
     @ObservationIgnored private var sessions: [String: PeerSession] = [:]
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
@@ -298,7 +299,9 @@ public final class SyncController {
             node.setDialsThroughRelays(true)
             node.setRelay(relayAddress)
             observe(node)
-            startHostService(on: node, registry: registry, approvals: DeviceApprovals(store: store, configuration: remote), deviceName: configuration.deviceName)
+            let approvals = DeviceApprovals(store: store, configuration: remote)
+            self.approvals = approvals
+            startHostService(on: node, registry: registry, approvals: approvals, deviceName: configuration.deviceName)
 
             status = .running
             Self.log.notice("Syncing as \(identity.endpointID.prefix(12), privacy: .public)")
@@ -326,6 +329,7 @@ public final class SyncController {
         node = nil
         registry = nil
         trustedHosts = nil
+        approvals = nil
         hostService = nil
         engine = nil
     }
@@ -389,6 +393,51 @@ public final class SyncController {
         node?.setRelay(canonical)
         Task { await publishThisMac() }
         return true
+    }
+
+    /// Revokes the Mac `peerID`, as for a lost or stolen one: this Mac stops
+    /// serving it and pulling from it, and the revocation goes to the
+    /// account. Every other Mac does the same once iCloud Keychain delivers
+    /// it, even while the revoked Mac is still signed in. SyncThing can't
+    /// undo it.
+    public func revoke(peerID: String) async {
+        guard let registry, let trustedHosts, let approvals else { return }
+        let name: String
+        if let known = sessions[peerID]?.state.name {
+            name = known
+        } else {
+            name = (try? await Self.offMain { try registry.record(for: peerID)?.name }) ?? "Mac"
+        }
+        let revocation = DeviceRevocation(endpointID: peerID, deviceName: name)
+        do {
+            try await Self.offMain {
+                try Self.revoke(revocation, in: registry, approvals: approvals, trustedHosts: trustedHosts)
+            }
+        } catch {
+            Self.log.error("Couldn't revoke \(peerID.prefix(12), privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        await hostService?.disconnect(endpointID: peerID)
+        sessions[peerID]?.stop()
+        sessions[peerID] = nil
+        await refreshPeers()
+    }
+
+    /// Denies `revocation`'s Mac on this Mac, as host and as client, then
+    /// revokes it on the account. Each step runs even if an earlier one
+    /// fails, so a failed account write still leaves this Mac refusing it
+    /// and a failed local write still tells the account; throws the first
+    /// error.
+    nonisolated static func revoke(
+        _ revocation: DeviceRevocation,
+        in registry: DeviceRegistry,
+        approvals: DeviceApprovals,
+        trustedHosts: TrustedHosts
+    ) throws {
+        var firstError: (any Error)?
+        do { try approvals.applyRevocations([revocation]) } catch { firstError = firstError ?? error }
+        do { try trustedHosts.applyRevocations([revocation]) } catch { firstError = firstError ?? error }
+        do { try registry.revoke(revocation) } catch { firstError = firstError ?? error }
+        if let firstError { throw firstError }
     }
 
     // MARK: - Peers

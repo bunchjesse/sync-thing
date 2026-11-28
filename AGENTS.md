@@ -26,7 +26,9 @@ the Macs on one Apple Account. See `README.md` for the design.
   - `SyncServer` / `HTTPSyncPeer` — the loopback HTTP API (`/v1/…`) and its
     client.
   - `FileWatcher` — FSEvents.
-  - `SyncController` — wires the engine to DeviceTunnel and publishes UI state.
+  - `SyncController` — wires the engine to DeviceTunnel and publishes UI state,
+    including revoking a lost Mac (`revoke(peerID:)`: local denials first,
+    then the account's revocation).
 
 ## Building and testing
 

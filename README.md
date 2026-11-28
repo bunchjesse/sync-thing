@@ -24,8 +24,10 @@ set the relay and Open at Login.
   registry. Any Mac in that registry — that is, signed in to the same Apple
   Account — is trusted automatically, both as a host and as one to pull
   from, until it's revoked on the account; a revoked Mac stays shut out, even
-  if it deletes the revocation. SyncThing has no UI that revokes a Mac yet,
-  but honors any revocation on the account.
+  if it deletes the revocation. For a lost or stolen Mac, choose Revoke… on
+  its row under Other Macs: this Mac denies it at once, and every other Mac
+  does the same once iCloud Keychain delivers the revocation. SyncThing can't
+  undo a revocation.
 - **Transport**: each Mac runs a small HTTP server on `127.0.0.1` (Hummingbird).
   Other Macs reach it only through an SSH tunnel, with a bearer token issued
   per Mac when its tunnel is admitted.
