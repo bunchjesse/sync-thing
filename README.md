@@ -24,8 +24,8 @@ this Mac and each of the others, and set the relay and Open at Login.
   registry. Every Mac in that registry — that is, signed in to the same
   Apple Account — is in a circle of trust and syncs with every other one,
   both ways, with no pairing step. Each Mac has a sync switch, on by
-  default, in the window's Macs section: **Sync this Mac** first, then one
-  on each other Mac's row. Any Mac can flip any Mac's switch, and the switch applies on every
+  default, in the window's Macs section: **Sync this Mac** sits with the
+  relay, and each other Mac's row in the group below has its own. Any Mac can flip any Mac's switch, and the switch applies on every
   Mac once iCloud Keychain delivers it; a Mac switched off syncs with none.
   For a Mac you sold or no longer use, choose **Remove from List…**: its
   record leaves the registry, which shuts it out of every Mac. If it's still

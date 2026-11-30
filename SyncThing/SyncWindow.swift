@@ -205,9 +205,9 @@ private struct ItemRow: View {
     }
 }
 
-/// The Macs in the sync circle: this Mac's switch first, then each other
-/// Mac with how it's reached and its switch, then the relay that reaches
-/// them from other networks.
+/// The Macs in the sync circle: a group with this Mac's switch and the
+/// relay that reaches the others from other networks, then an unheaded
+/// group with each other Mac, how it's reached, and its switch.
 private struct PeersSection: View {
     let controller: SyncController
     @State private var relay = ""
@@ -215,7 +215,7 @@ private struct PeersSection: View {
     @FocusState private var relayIsFocused: Bool
 
     var body: some View {
-        Section {
+        Section("Macs") {
             Toggle(isOn: Binding(get: { controller.isSyncingEnabled }, set: { enabled in Task { await controller.setSyncingEnabled(enabled) } })) {
                 Text("Sync this Mac")
                 Text(controller.isSyncingEnabled
@@ -223,6 +223,20 @@ private struct PeersSection: View {
                     : "This Mac syncs with none of your Macs.")
             }
             .disabled(controller.status != .running)
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Relay", text: $relay, prompt: Text("None"))
+                    .focused($relayIsFocused)
+                    .onSubmit(applyRelay)
+                    .onChange(of: relayIsFocused) { _, isFocused in
+                        if !isFocused { applyRelay() }
+                    }
+                Text(relayCaption)
+                    .font(.caption)
+                    .foregroundStyle(relayCaptionStyle)
+            }
+        }
+        .onAppear { relay = controller.relayAddress ?? "" }
+        Section {
             if controller.peers.isEmpty {
                 Text("Open SyncThing on another Mac signed in to the same Apple Account.")
                     .foregroundStyle(.secondary)
@@ -236,25 +250,11 @@ private struct PeersSection: View {
                     )
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                TextField("Relay", text: $relay, prompt: Text("None"))
-                    .focused($relayIsFocused)
-                    .onSubmit(applyRelay)
-                    .onChange(of: relayIsFocused) { _, isFocused in
-                        if !isFocused { applyRelay() }
-                    }
-                Text(relayCaption)
-                    .font(.caption)
-                    .foregroundStyle(relayCaptionStyle)
-            }
-        } header: {
-            Text("Macs")
         } footer: {
             Text("Turn off syncing for a Mac to exclude it from the sync circle. This is equivalent to taking the Mac offline should you ever decide to re-enable syncing at a later date.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .onAppear { relay = controller.relayAddress ?? "" }
     }
 
     /// The line under the relay field: why the entry was refused, how the
@@ -337,7 +337,7 @@ private struct PeerRow: View {
             }
             Toggle("Sync \(peer.name)", isOn: syncingEnabled)
                 .toggleStyle(.switch)
-                .controlSize(.small)
+                .controlSize(.mini)
                 .labelsHidden()
                 .help("Sync \(peer.name)")
             Menu {

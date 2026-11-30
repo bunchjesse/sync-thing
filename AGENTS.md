@@ -9,8 +9,8 @@ the Macs on one Apple Account. See `README.md` for the design.
   `MenuBarExtra` and the window scene; its `AppDelegate` owns the
   `SyncController` and the `Updater`), `StatusMenu` (a status line, recent
   files, Open, Check for Updates, Quit), `SyncWindow` (items; the Macs
-  section with Sync this Mac, each other Mac's switch and Remove from List,
-  and the relay; the join question; Open at Login; and updates), `Updater` (Sparkle's
+  section with Sync this Mac and the relay, then each other Mac's switch
+  and Remove from List; the join question; Open at Login; and updates), `Updater` (Sparkle's
   `SPUStandardUpdaterController`
   with gentle reminders, since the app has no Dock icon), `AppIcon.icon` and
   `AppIconDebug.icon` (Icon Composer icons with SVG layers), and
