@@ -13,21 +13,30 @@ they're on different networks.
 The menu bar icon's menu says how many of your other Macs it reaches and lists
 the ten most recently changed synced files; click one to open it, or hold
 Option to show it in Finder. **Open SyncThing** opens the window where you add
-and remove folders and files, see your other Macs and sync with them now, and
-set the relay and Open at Login.
+and remove folders and files, see your other Macs, switch syncing on or off
+for each of them and sync with them now, and set the relay and Open at Login.
 
 ## How it works
 
 - **Discovery and trust** come from
   [device-tunnel](https://github.com/bunchjesse/device-tunnel). Each Mac has
   an Ed25519 identity and publishes a record in an iCloud Keychain synced
-  registry. Any Mac in that registry — that is, signed in to the same Apple
-  Account — is trusted automatically, both as a host and as one to pull
-  from, until it's revoked on the account; a revoked Mac stays shut out, even
-  if it deletes the revocation. For a lost or stolen Mac, choose Revoke… on
-  its row under Other Macs: this Mac denies it at once, and every other Mac
-  does the same once iCloud Keychain delivers the revocation. SyncThing can't
-  undo a revocation.
+  registry. Every Mac in that registry — that is, signed in to the same
+  Apple Account — is in a circle of trust and syncs with every other one,
+  both ways, with no pairing step. Each Mac has a **Syncing Enabled** switch,
+  on by default: on its row under Other Macs, and for this Mac under
+  Options. Any Mac can flip any Mac's switch, and the switch applies on every
+  Mac once iCloud Keychain delivers it; a Mac switched off syncs with none.
+  For a Mac you sold or no longer use, choose **Remove from List…**: its
+  record leaves the registry, which shuts it out of every Mac. If it's still
+  signed in it appears again, with its switch as it was. A Mac that's lost
+  still holds your iCloud Keychain, so it could switch itself back on; remove
+  it from your Apple Account to keep it out for good.
+- **Outsiders can't get in.** A Mac answers only devices that prove they hold
+  the account's records at its access gate; every tunnel is SSH with both
+  ends authenticated by their Ed25519 keys, which the registry pins, so a
+  relay or anyone else on the path sees only ciphertext and can't pose as
+  either Mac.
 - **Transport**: each Mac runs a small HTTP server on `127.0.0.1` (Hummingbird).
   Other Macs reach it only through an SSH tunnel, with a bearer token issued
   per Mac when its tunnel is admitted.

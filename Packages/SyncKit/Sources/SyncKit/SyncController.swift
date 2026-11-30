@@ -29,19 +29,26 @@ public struct SyncConfiguration: Sendable {
 
 /// Runs syncing on this Mac and publishes its state to the UI.
 ///
-/// Each Mac is both a host and a client. As a host it serves its items to
-/// the account's other Macs through ``RemoteHostService``, which admits any
-/// Mac signed in to the same Apple Account that hasn't been revoked. As a
-/// client it trusts every such Mac in ``TrustedHosts`` — a revoked one stays
-/// distrusted for good, even once its revocation is gone — and keeps a
-/// ``RemoteHostLink`` to every other Mac in the iCloud Keychain registry —
-/// found over Bonjour or at its published addresses, and through a relay
-/// when one is set — and pulls from it whenever it connects, when it says
-/// it changed, and every ``pullInterval``. When this Mac's files change it
-/// tells every connected Mac, which then pulls. The registry is read at
-/// launch, on wake, every ``registryPollInterval``, and when a Mac it
-/// doesn't list yet says it changed. Items that reached copies this Mac
-/// already had wait for ``answerJoin(_:with:)``.
+/// Each Mac is both a host and a client, and syncs with every Mac in the
+/// account's ``CircleOfTrust``: every Mac in the iCloud Keychain registry
+/// whose Syncing Enabled switch is on, with no pairing step. As a host it
+/// serves its items to those Macs through ``RemoteHostService``. As a client
+/// it keeps a ``RemoteHostLink`` to every other Mac in the registry — found
+/// over Bonjour or at its published addresses, and through a relay when one
+/// is set — and pulls from it whenever it connects, when it says it changed,
+/// and every ``pullInterval``. When this Mac's files change it tells every
+/// connected Mac, which then pulls.
+///
+/// Any Mac can switch any Mac off, itself included
+/// (``setSyncingEnabled(_:peerID:)``, ``setSyncingEnabled(_:)``), for every
+/// Mac on the account; a Mac switched off syncs with none. The registry is
+/// read at launch, on wake, every ``registryPollInterval``, and when a Mac
+/// it doesn't list yet says it changed; a read that no longer lists this
+/// Mac, because another removed it from the list, publishes it again. The
+/// switches are read again every ``pullInterval``, so a switch flipped on
+/// another Mac applies here within about a minute of iCloud Keychain
+/// delivering it. Items that reached copies this Mac already had wait for
+/// ``answerJoin(_:with:)``.
 @MainActor
 @Observable
 public final class SyncController {
@@ -88,6 +95,9 @@ public final class SyncController {
         public enum Connection: Hashable, Sendable {
             /// Dialing it.
             case connecting
+            /// Not syncing, because it or this Mac is switched off, here or
+            /// in the copy of the switches the other Mac holds.
+            case switchedOff
             /// Connected, directly or through the relay.
             case connected(ConnectionPath)
             /// Not reachable right now, for the given reason. The link keeps
@@ -101,6 +111,8 @@ public final class SyncController {
         public var name: String
         /// How this Mac reaches it.
         public var connection: Connection
+        /// Whether its Syncing Enabled switch is on.
+        public var isSyncingEnabled: Bool
         /// Whether a pull from it is under way.
         public var isSyncing: Bool
         /// When the last pull that reached it finished.
@@ -115,10 +127,11 @@ public final class SyncController {
         }
 
         /// Creates a peer state.
-        public init(id: String, name: String, connection: Connection, isSyncing: Bool = false, lastSynced: Date? = nil, lastError: String? = nil) {
+        public init(id: String, name: String, connection: Connection, isSyncingEnabled: Bool = true, isSyncing: Bool = false, lastSynced: Date? = nil, lastError: String? = nil) {
             self.id = id
             self.name = name
             self.connection = connection
+            self.isSyncingEnabled = isSyncingEnabled
             self.isSyncing = isSyncing
             self.lastSynced = lastSynced
             self.lastError = lastError
@@ -131,6 +144,9 @@ public final class SyncController {
     public private(set) var items: [ItemState] = []
     /// The account's other Macs, sorted by name.
     public private(set) var peers: [PeerState] = []
+    /// Whether this Mac's Syncing Enabled switch is on. While it's off this
+    /// Mac syncs with none of the others.
+    public private(set) var isSyncingEnabled = true
     /// The relay this Mac registers with, as `host:port`, or nil for none.
     public private(set) var relayAddress: String?
     /// Where this Mac's registration with its relay stands.
@@ -151,7 +167,7 @@ public final class SyncController {
     static let recentFileLimit = 10
 
     /// How often every connected Mac is pulled from, in case a change
-    /// announcement was missed.
+    /// announcement was missed, and the switches are read again.
     static let pullInterval: Duration = .seconds(60)
     /// How often every item is rescanned, in case FSEvents missed a change.
     static let rescanInterval: Duration = .seconds(600)
@@ -184,9 +200,12 @@ public final class SyncController {
     @ObservationIgnored private var watcher: FileWatcher?
     @ObservationIgnored private var identity: DeviceIdentity?
     @ObservationIgnored private var node: RemoteNode?
-    @ObservationIgnored private var registry: DeviceRegistry?
-    @ObservationIgnored private var trustedHosts: TrustedHosts?
-    @ObservationIgnored private var approvals: DeviceApprovals?
+    /// The account's Macs and their switches, shared by the host service
+    /// and every link.
+    @ObservationIgnored private var circle: CircleOfTrust?
+    /// The endpoint IDs, this Mac's and its peers', whose Syncing Enabled
+    /// switch was off at the last read.
+    @ObservationIgnored private var excludedIDs: Set<String> = []
     @ObservationIgnored private var hostService: RemoteHostService?
     @ObservationIgnored private var sessions: [String: PeerSession] = [:]
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
@@ -217,6 +236,7 @@ public final class SyncController {
         previewStatus: Status,
         items: [ItemState],
         peers: [PeerState],
+        isSyncingEnabled: Bool,
         relayAddress: String?,
         relayStatus: RemoteNode.RelayStatus?,
         joinQuestion: JoinQuestion?
@@ -226,6 +246,7 @@ public final class SyncController {
         self.status = previewStatus
         self.items = items
         self.peers = peers
+        self.isSyncingEnabled = isSyncingEnabled
         self.relayAddress = relayAddress
         self.relayStatus = relayStatus ?? (relayAddress == nil ? .off : .registered)
         self.joinQuestion = joinQuestion
@@ -239,6 +260,7 @@ public final class SyncController {
         status: Status = .running,
         items: [ItemState] = [],
         peers: [PeerState] = [],
+        isSyncingEnabled: Bool = true,
         relayAddress: String? = nil,
         relayStatus: RemoteNode.RelayStatus? = nil,
         joinQuestion: JoinQuestion? = nil
@@ -247,6 +269,7 @@ public final class SyncController {
             previewStatus: status,
             items: items,
             peers: peers,
+            isSyncingEnabled: isSyncingEnabled,
             relayAddress: relayAddress,
             relayStatus: relayStatus,
             joinQuestion: joinQuestion
@@ -289,23 +312,20 @@ public final class SyncController {
             self.watcher = watcher
             await refreshItems()
 
-            let registry = DeviceRegistry(store: store, configuration: remote)
-            self.registry = registry
-            trustedHosts = TrustedHosts(store: store, configuration: remote)
+            let circle = CircleOfTrust(store: store, configuration: remote)
+            self.circle = circle
             let portKey = Self.defaultsKey(Self.listeningPortKey, for: configuration)
             let storedPort = UInt16(exactly: defaults.integer(forKey: portKey)).flatMap { $0 == 0 ? nil : $0 }
-            let node = try await RemoteNode.start(identity: identity, configuration: remote, acceptingDevicesIn: registry, preferredPort: storedPort)
+            let node = try await RemoteNode.start(identity: identity, configuration: remote, acceptingDevicesIn: circle.registry, preferredPort: storedPort)
             self.node = node
             node.setDialsThroughRelays(true)
             node.setRelay(relayAddress)
             observe(node)
-            let approvals = DeviceApprovals(store: store, configuration: remote)
-            self.approvals = approvals
-            startHostService(on: node, registry: registry, approvals: approvals, deviceName: configuration.deviceName)
+            startHostService(on: node, circle: circle, deviceName: configuration.deviceName)
 
             status = .running
             Self.log.notice("Syncing as \(identity.endpointID.prefix(12), privacy: .public)")
-            await publishThisMac(registry: registry)
+            await publishThisMac()
             await refreshPeers()
             startTimers()
             await rescanAndAnnounce()
@@ -327,9 +347,7 @@ public final class SyncController {
         watcher = nil
         server = nil
         node = nil
-        registry = nil
-        trustedHosts = nil
-        approvals = nil
+        circle = nil
         hostService = nil
         engine = nil
     }
@@ -395,78 +413,104 @@ public final class SyncController {
         return true
     }
 
-    /// Revokes the Mac `peerID`, as for a lost or stolen one: this Mac stops
-    /// serving it and pulling from it, and the revocation goes to the
-    /// account. Every other Mac does the same once iCloud Keychain delivers
-    /// it, even while the revoked Mac is still signed in. SyncThing can't
-    /// undo it.
-    public func revoke(peerID: String) async {
-        guard let registry, let trustedHosts, let approvals else { return }
-        let name: String
-        if let known = sessions[peerID]?.state.name {
-            name = known
-        } else {
-            name = (try? await Self.offMain { try registry.record(for: peerID)?.name }) ?? "Mac"
-        }
-        let revocation = DeviceRevocation(endpointID: peerID, deviceName: name)
+    // MARK: - Circle of trust
+
+    /// Switches this Mac's Syncing Enabled on or off, for every Mac on the
+    /// account. While it's off this Mac serves and pulls from none of them.
+    public func setSyncingEnabled(_ enabled: Bool) async {
+        guard let identity else { return }
+        await writeSwitch(enabled, endpointID: identity.endpointID)
+    }
+
+    /// Switches `peerID`'s Syncing Enabled on or off, for every Mac on the
+    /// account. While it's off no Mac serves it or pulls from it.
+    public func setSyncingEnabled(_ enabled: Bool, peerID: String) async {
+        await writeSwitch(enabled, endpointID: peerID)
+    }
+
+    /// Writes `endpointID`'s switch, then applies the circle here at once;
+    /// other Macs apply it once iCloud Keychain delivers it.
+    private func writeSwitch(_ enabled: Bool, endpointID: String) async {
+        guard let circle else { return }
         do {
-            try await Self.offMain {
-                try Self.revoke(revocation, in: registry, approvals: approvals, trustedHosts: trustedHosts)
-            }
+            try await Self.offMain { try circle.setIncluded(enabled, endpointID: endpointID) }
         } catch {
-            Self.log.error("Couldn't revoke \(peerID.prefix(12), privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.log.error("Couldn't switch \(endpointID.prefix(12), privacy: .public) \(enabled ? "on" : "off", privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        await applyCircle()
+    }
+
+    /// Removes `peerID` from the account's list, for a Mac that's sold or
+    /// gone: deletes its registry record, which shuts it out of every Mac on
+    /// the account, and disconnects it. A removed Mac that's still signed in
+    /// publishes its record again, with its switch as it was; removing it
+    /// from the Apple Account keeps it out for good.
+    public func removeFromList(peerID: String) async {
+        guard let circle else { return }
+        do {
+            try await Self.offMain { try circle.remove(endpointID: peerID) }
+        } catch {
+            Self.log.error("Couldn't remove \(peerID.prefix(12), privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return
         }
         await hostService?.disconnect(endpointID: peerID)
-        sessions[peerID]?.stop()
-        sessions[peerID] = nil
         await refreshPeers()
     }
 
-    /// Denies `revocation`'s Mac on this Mac, as host and as client, then
-    /// revokes it on the account. Each step runs even if an earlier one
-    /// fails, so a failed account write still leaves this Mac refusing it
-    /// and a failed local write still tells the account; throws the first
-    /// error.
-    nonisolated static func revoke(
-        _ revocation: DeviceRevocation,
-        in registry: DeviceRegistry,
-        approvals: DeviceApprovals,
-        trustedHosts: TrustedHosts
-    ) throws {
-        var firstError: (any Error)?
-        do { try approvals.applyRevocations([revocation]) } catch { firstError = firstError ?? error }
-        do { try trustedHosts.applyRevocations([revocation]) } catch { firstError = firstError ?? error }
-        do { try registry.revoke(revocation) } catch { firstError = firstError ?? error }
-        if let firstError { throw firstError }
+    /// Re-reads the switches of this Mac and every linked one into the UI,
+    /// then has the host service and every link act on them: tunnels of
+    /// Macs that left the circle close, and links it kept out dial again
+    /// once both Macs are back in. A switch that can't be read shows as on
+    /// here, but the host service and links read it again and fail closed.
+    private func applyCircle() async {
+        guard let circle, let identity else { return }
+        let ids = [identity.endpointID] + sessions.keys
+        do {
+            let excluded = try await Self.offMain { try Self.switchedOff(ids, in: circle) }
+            if excluded != excludedIDs {
+                excludedIDs = excluded
+            }
+        } catch {
+            Self.log.error("Couldn't read the Syncing Enabled switches: \(error.localizedDescription, privacy: .public)")
+        }
+        let enabled = !excludedIDs.contains(identity.endpointID)
+        if enabled != isSyncingEnabled {
+            isSyncingEnabled = enabled
+        }
+        publishPeers()
+        await hostService?.enforceCircle()
+        sessions.values.forEach { $0.circleChanged() }
+    }
+
+    /// Which of `endpointIDs` are switched off in `circle`.
+    nonisolated static func switchedOff(_ endpointIDs: [String], in circle: CircleOfTrust) throws -> Set<String> {
+        Set(try endpointIDs.filter { try !circle.includes($0) })
     }
 
     // MARK: - Peers
 
     /// Re-reads the registry: links to Macs that joined, drops ones that
-    /// left, and hands record changes to the links.
+    /// left, hands record changes to the links, and applies the circle. A
+    /// registry that no longer lists this Mac gets its record again.
     private func refreshPeers() async {
-        guard let identity, let node, let engine, let registry, let trustedHosts else { return }
-        let hosts: [DeviceRecord]
+        guard let identity, let node, let engine, let circle else { return }
+        let read: (hosts: [DeviceRecord], isListed: Bool)
         do {
-            hosts = try await Self.offMain {
-                let macs = try registry.records().filter { $0.endpointID != identity.endpointID && $0.canHost && $0.platform == .macOS }
-                try Self.trustAccountMacs(macs, in: trustedHosts, revocations: registry.revocations())
-                return macs
+            read = try await Self.offMain {
+                let records = try circle.registry.records()
+                let hosts = records.filter { $0.endpointID != identity.endpointID && $0.canHost && $0.platform == .macOS }
+                return (hosts, records.contains { $0.endpointID == identity.endpointID })
             }
         } catch {
             // Fails whole; the next poll tries again.
-            Self.log.error("Couldn't read the device registry or record trust: \(error.localizedDescription, privacy: .public)")
+            Self.log.error("Couldn't read the device registry: \(error.localizedDescription, privacy: .public)")
             return
         }
-        if let hostService {
-            Task {
-                do {
-                    try await hostService.applyRevocations()
-                } catch {
-                    Self.log.error("Couldn't apply revocations to connected Macs: \(error.localizedDescription, privacy: .public)")
-                }
-            }
+        if !read.isListed {
+            Self.log.notice("The registry doesn't list this Mac; publishing it again")
+            await publishThisMac()
         }
+        let hosts = read.hosts
         let ids = Set(hosts.map(\.endpointID))
         for (id, session) in sessions where !ids.contains(id) {
             session.stop()
@@ -476,28 +520,24 @@ public final class SyncController {
             if let session = sessions[record.endpointID] {
                 session.update(record: record)
             } else {
-                let session = PeerSession(record: record, node: node, trustedHosts: trustedHosts, engine: engine) { [weak self] in
+                let session = PeerSession(record: record, node: node, circle: circle, engine: engine) { [weak self] in
                     self?.publishPeers()
                 }
                 sessions[record.endpointID] = session
                 session.start()
             }
         }
-        publishPeers()
-    }
-
-    /// Distrusts every revoked Mac for good, then trusts each of `hosts`
-    /// this Mac hasn't decided about, since every Mac on the account is
-    /// trusted. A Mac distrusted once stays distrusted.
-    nonisolated static func trustAccountMacs(_ hosts: [DeviceRecord], in trustedHosts: TrustedHosts, revocations: [DeviceRevocation]) throws {
-        try trustedHosts.applyRevocations(revocations)
-        for host in hosts where try trustedHosts.decision(for: host.endpointID) == nil {
-            try trustedHosts.trust(host)
-        }
+        await applyCircle()
     }
 
     private func publishPeers() {
-        let states = sessions.values.map(\.state).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let states = sessions.values
+            .map { session in
+                var state = session.state
+                state.isSyncingEnabled = !excludedIDs.contains(state.id)
+                return state
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         if states != peers {
             peers = states
         }
@@ -595,18 +635,16 @@ public final class SyncController {
 
     // MARK: - Tunnel
 
-    private func startHostService(on node: RemoteNode, registry: DeviceRegistry, approvals: DeviceApprovals, deviceName: String) {
+    /// Serves this Mac's items to every Mac in the circle.
+    private func startHostService(on node: RemoteNode, circle: CircleOfTrust, deviceName: String) {
         let tokens = tokens
         let server = server
         let service = RemoteHostService(node: node, environment: RemoteHostService.Environment(
-            registry: registry,
-            approvals: approvals,
+            circle: circle,
             hostName: { deviceName },
             localPort: { server?.port },
             token: { tokens.token(for: $0) },
             revokeToken: { tokens.revoke($0) },
-            // Every Mac signed in to this Apple Account is trusted.
-            requestApproval: { _ in .approved },
             isAcceptingConnections: { true },
             connectionsChanged: { _ in }
         ))
@@ -643,6 +681,7 @@ public final class SyncController {
         tasks.append(Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pullInterval)
+                await self?.applyCircle()
                 self?.syncNow()
             }
         })
@@ -674,12 +713,8 @@ public final class SyncController {
     }
 
     /// Writes this Mac's registry record, after any write already under way.
-    private func publishThisMac(registry: DeviceRegistry? = nil) async {
-        guard let configuration, let identity, let node else { return }
-        let registry = registry ?? DeviceRegistry(
-            store: SystemKeychainStore(accessGroup: configuration.remoteAccess.keychainAccessGroup),
-            configuration: configuration.remoteAccess
-        )
+    private func publishThisMac() async {
+        guard let configuration, let identity, let node, let registry = circle?.registry else { return }
         if let port = node.listeningPort {
             defaults.set(Int(port), forKey: Self.defaultsKey(Self.listeningPortKey, for: configuration))
         }
@@ -733,12 +768,15 @@ final class PeerSession {
     private let pullRequests: AsyncStream<Void>.Continuation
     private var loop: Task<Void, Never>?
 
-    init(record: DeviceRecord, node: RemoteNode, trustedHosts: TrustedHosts, engine: SyncEngine, onChange: @escaping @MainActor () -> Void) {
+    /// Creates a session with the Mac `record` describes, linking to it
+    /// over `node` while both Macs are in `circle`. `onChange` follows
+    /// ``state``.
+    init(record: DeviceRecord, node: RemoteNode, circle: CircleOfTrust, engine: SyncEngine, onChange: @escaping @MainActor () -> Void) {
         self.engine = engine
         self.onChange = onChange
         self.state = .init(id: record.endpointID, name: record.name, connection: .connecting)
         (pulls, pullRequests) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-        self.link = RemoteHostLink(node: node, host: record, trustedHosts: trustedHosts) { [weak self] linkState in
+        self.link = RemoteHostLink(node: node, host: record, circle: circle) { [weak self] linkState in
             await self?.linkChanged(linkState)
         }
     }
@@ -797,6 +835,9 @@ final class PeerSession {
     func routesChanged() { Task { await link.routesChanged() } }
     /// Drops the connection and dials again.
     func reconnect() { Task { await link.reconnect() } }
+    /// Has the link check the circle again: it disconnects if either Mac
+    /// left, and dials at once if both are back.
+    func circleChanged() { Task { await link.circleChanged() } }
 
     private static let log = Logger(subsystem: "dev.bunch.SyncKit", category: "peer")
 
@@ -806,21 +847,18 @@ final class PeerSession {
             peer = HTTPSyncPeer(id: state.id, port: port, token: token)
             state.connection = .connected(path)
             pullRequests.yield()
-        case .connecting, .awaitingApproval:
+        case .connecting:
             peer = nil
             state.connection = .connecting
+        case .excluded:
+            peer = nil
+            state.connection = .switchedOff
         case .notRecognized:
             peer = nil
             state.connection = .unreachable("Waiting for iCloud Keychain to reach \(state.name).")
         case .localNetworkDenied:
             peer = nil
             state.connection = .unreachable("Local Network access is off for SyncThing.")
-        case .denied:
-            peer = nil
-            state.connection = .unreachable("\(state.name) refused this Mac.")
-        case .untrustedHost:
-            peer = nil
-            state.connection = .unreachable("This Mac no longer trusts \(state.name).")
         case .unavailable(let reason), .unreachable(let reason):
             peer = nil
             state.connection = .unreachable(reason)

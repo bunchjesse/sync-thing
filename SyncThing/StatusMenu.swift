@@ -51,8 +51,8 @@ struct StatusMenu: View {
             .keyboardShortcut("q")
     }
 
-    /// How syncing stands: starting, pulling, no other Macs yet, or which
-    /// of the other Macs this one reaches.
+    /// How syncing stands: starting, pulling, switched off, no other Macs
+    /// yet, or which of the Macs with syncing on this one reaches.
     private var summary: String {
         if controller.status == .starting {
             return "Starting…"
@@ -60,10 +60,16 @@ struct StatusMenu: View {
         if controller.isSyncing {
             return "Syncing…"
         }
-        let peers = controller.peers
+        if !controller.isSyncingEnabled {
+            return "Syncing is off for this Mac"
+        }
+        if controller.peers.isEmpty {
+            return "No other Macs yet"
+        }
+        let peers = controller.peers.filter(\.isSyncingEnabled)
         let connected = peers.filter(\.isConnected)
         if peers.isEmpty {
-            return "No other Macs yet"
+            return "Syncing is off for your other Macs"
         }
         if connected.isEmpty {
             return "Not connected to your other Macs"

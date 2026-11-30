@@ -1,5 +1,5 @@
 {
-  "originHash" : "193010c0ea4dae7ff3057b1ddef4b17ea1fe62a67503e72b191dbf040d39e5d0",
+  "originHash" : "e78debca8bbac965d83234fe996b9f7fbbab2c728dca34a80cd973eaa55a060b",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/bunchjesse/device-tunnel.git",
       "state" : {
-        "revision" : "1ea2462e4f41c55110a2b120e050275de0c0c659",
+        "revision" : "26f47dec7adf9f71dabd11dd4fced873f6c6c4ee",
         "version" : "0.2.0"
       }
     },
