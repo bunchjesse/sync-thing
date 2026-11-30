@@ -8,9 +8,9 @@ the Macs on one Apple Account. See `README.md` for the design.
 - `SyncThing/` — the app target. Keep it thin: `SyncThingApp` (the
   `MenuBarExtra` and the window scene; its `AppDelegate` owns the
   `SyncController` and the `Updater`), `StatusMenu` (a status line, recent
-  files, Open, Check for Updates, Quit), `SyncWindow` (items, Macs with
-  their Syncing Enabled switches and Remove from List, Sync Now, the join
-  question, options with this Mac's own switch, and updates), `Updater` (Sparkle's
+  files, Open, Check for Updates, Quit), `SyncWindow` (items; the Macs
+  section with Sync this Mac, each other Mac's switch and Remove from List,
+  and the relay; the join question; Open at Login; and updates), `Updater` (Sparkle's
   `SPUStandardUpdaterController`
   with gentle reminders, since the app has no Dock icon), `AppIcon.icon` and
   `AppIconDebug.icon` (Icon Composer icons with SVG layers), and
@@ -28,7 +28,7 @@ the Macs on one Apple Account. See `README.md` for the design.
     client.
   - `FileWatcher` — FSEvents.
   - `SyncController` — wires the engine to DeviceTunnel's `CircleOfTrust` and
-    publishes UI state: the Syncing Enabled switches
+    publishes UI state: the sync switches
     (`setSyncingEnabled(_:peerID:)`, `setSyncingEnabled(_:)`) and Remove from
     List (`removeFromList(peerID:)`). After every registry read and switch
     change it calls `applyCircle()`, which has the host service

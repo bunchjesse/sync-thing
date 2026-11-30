@@ -13,8 +13,8 @@ they're on different networks.
 The menu bar icon's menu says how many of your other Macs it reaches and lists
 the ten most recently changed synced files; click one to open it, or hold
 Option to show it in Finder. **Open SyncThing** opens the window where you add
-and remove folders and files, see your other Macs, switch syncing on or off
-for each of them and sync with them now, and set the relay and Open at Login.
+and remove folders and files, see your Macs, switch syncing on or off for
+this Mac and each of the others, and set the relay and Open at Login.
 
 ## How it works
 
@@ -23,9 +23,9 @@ for each of them and sync with them now, and set the relay and Open at Login.
   an Ed25519 identity and publishes a record in an iCloud Keychain synced
   registry. Every Mac in that registry — that is, signed in to the same
   Apple Account — is in a circle of trust and syncs with every other one,
-  both ways, with no pairing step. Each Mac has a **Syncing Enabled** switch,
-  on by default: on its row under Other Macs, and for this Mac under
-  Options. Any Mac can flip any Mac's switch, and the switch applies on every
+  both ways, with no pairing step. Each Mac has a sync switch, on by
+  default, in the window's Macs section: **Sync this Mac** first, then one
+  on each other Mac's row. Any Mac can flip any Mac's switch, and the switch applies on every
   Mac once iCloud Keychain delivers it; a Mac switched off syncs with none.
   For a Mac you sold or no longer use, choose **Remove from List…**: its
   record leaves the registry, which shuts it out of every Mac. If it's still
@@ -158,7 +158,7 @@ open -n --env SYNCTHING_INSTANCE=b --env SYNCTHING_HOME=/tmp/b "$APP"
 ### Relay
 
 The relay is off by default. To use one, enter its `host[:port]` in the
-SyncThing window's Options.
+SyncThing window's Macs section.
 The relay must allow the build's namespace — for the deployment in
 `personal-site`, add `dev.bunch.SyncThing` and `dev.bunch.SyncThing.debug` to
 `RELAY_ALLOWED_NAMESPACES`.

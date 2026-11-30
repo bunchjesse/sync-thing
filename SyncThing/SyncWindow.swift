@@ -33,7 +33,7 @@ struct SyncWindow: View {
             }
             ItemsSection(controller: controller)
             PeersSection(controller: controller)
-            OptionsSection(controller: controller)
+            OptionsSection()
             UpdatesSection(updater: updater)
         }
         .formStyle(.grouped)
@@ -205,13 +205,24 @@ private struct ItemRow: View {
     }
 }
 
-/// The account's other Macs, how each is reached, the switch that keeps
-/// each in or out of syncing, and the button that pulls from them now.
+/// The Macs in the sync circle: this Mac's switch first, then each other
+/// Mac with how it's reached and its switch, then the relay that reaches
+/// them from other networks.
 private struct PeersSection: View {
     let controller: SyncController
+    @State private var relay = ""
+    @State private var relayIsInvalid = false
+    @FocusState private var relayIsFocused: Bool
 
     var body: some View {
         Section {
+            Toggle(isOn: Binding(get: { controller.isSyncingEnabled }, set: { enabled in Task { await controller.setSyncingEnabled(enabled) } })) {
+                Text("Sync this Mac")
+                Text(controller.isSyncingEnabled
+                    ? "This Mac syncs with your other Macs."
+                    : "This Mac syncs with none of your Macs.")
+            }
+            .disabled(controller.status != .running)
             if controller.peers.isEmpty {
                 Text("Open SyncThing on another Mac signed in to the same Apple Account.")
                     .foregroundStyle(.secondary)
@@ -224,158 +235,7 @@ private struct PeersSection: View {
                         remove: { Task { await controller.removeFromList(peerID: peer.id) } }
                     )
                 }
-                HStack {
-                    Spacer()
-                    Button("Sync Now", systemImage: "arrow.triangle.2.circlepath", action: controller.syncNow)
-                        .disabled(!controller.peers.contains(where: \.isConnected))
-                        .help("Pull changes from your other Macs now")
-                }
             }
-        } header: {
-            Text("Other Macs")
-        } footer: {
-            if !controller.peers.isEmpty {
-                Text("A Mac with Syncing Enabled off syncs with none of your Macs. The switches apply on every Mac signed in to your Apple Account.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-/// One of the account's other Macs.
-private struct PeerRow: View {
-    let peer: SyncController.PeerState
-    /// Whether this Mac's own Syncing Enabled switch is on.
-    let isThisMacEnabled: Bool
-    /// Switches the Mac's Syncing Enabled on or off for every Mac.
-    let setSyncingEnabled: @MainActor @Sendable (Bool) -> Void
-    /// Removes the Mac from the account's list.
-    let remove: () -> Void
-    /// Whether Remove from List is waiting for confirmation.
-    @State private var isConfirmingRemoval = false
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "desktopcomputer")
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(peer.name)
-                    .lineLimit(1)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 0)
-            if peer.isSyncing {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
-            }
-            Toggle("Syncing Enabled", isOn: syncingEnabled)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-                .help("Syncing Enabled")
-                .accessibilityLabel("Syncing Enabled for \(peer.name)")
-            Menu {
-                actions
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Options for \(peer.name)")
-        }
-        .contextMenu { actions }
-        .confirmationDialog("Remove \u{201C}\(peer.name)\u{201D} from the list?", isPresented: $isConfirmingRemoval) {
-            Button("Remove", role: .destructive, action: remove)
-        } message: {
-            Text("Use this for a Mac you sold or no longer use. If it’s still signed in to your Apple Account, it appears again, with Syncing Enabled as it was. To keep a lost Mac out for good, remove it from your Apple Account.")
-        }
-    }
-
-    /// The row's actions, in both its menu and its context menu.
-    @ViewBuilder private var actions: some View {
-        Toggle("Syncing Enabled", isOn: syncingEnabled)
-        Divider()
-        Button("Remove from List\u{2026}", role: .destructive) { isConfirmingRemoval = true }
-    }
-
-    /// The Mac's Syncing Enabled switch, which writes it for every Mac.
-    private var syncingEnabled: Binding<Bool> {
-        Binding(get: { peer.isSyncingEnabled }, set: setSyncingEnabled)
-    }
-
-    /// Whether the switches, as this Mac reads them, keep the two apart.
-    private var isSwitchedOff: Bool {
-        !peer.isSyncingEnabled || !isThisMacEnabled
-    }
-
-    private var statusColor: Color {
-        if isSwitchedOff {
-            return .secondary
-        }
-        return switch peer.connection {
-        case .connected: peer.lastError == nil ? .green : .orange
-        case .connecting: .yellow
-        case .switchedOff, .unreachable: .secondary
-        }
-    }
-
-    private var detail: String {
-        if !peer.isSyncingEnabled {
-            return "Syncing off"
-        }
-        if !isThisMacEnabled {
-            return "Syncing off for this Mac"
-        }
-        switch peer.connection {
-        case .connecting:
-            return "Connecting\u{2026}"
-        case .switchedOff:
-            return "Waiting for iCloud Keychain to switch syncing on"
-        case .unreachable(let reason):
-            return reason
-        case .connected(let path):
-            let route = path == .relay ? "Through relay" : "Local network"
-            if let error = peer.lastError {
-                return "\(route) · \(error)"
-            }
-            if let lastSynced = peer.lastSynced {
-                return "\(route) · Synced \(lastSynced.formatted(.relative(presentation: .named)))"
-            }
-            return route
-        }
-    }
-}
-
-/// This Mac's Syncing Enabled switch, Open at Login, and the relay.
-private struct OptionsSection: View {
-    let controller: SyncController
-    @State private var relay = ""
-    @State private var relayIsInvalid = false
-    @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
-    @FocusState private var relayIsFocused: Bool
-
-    var body: some View {
-        Section("Options") {
-            Toggle(isOn: Binding(get: { controller.isSyncingEnabled }, set: { enabled in Task { await controller.setSyncingEnabled(enabled) } })) {
-                Text("Syncing Enabled")
-                Text(controller.isSyncingEnabled
-                    ? "This Mac syncs with your other Macs."
-                    : "This Mac syncs with none of your Macs, on any of them.")
-            }
-            .disabled(controller.status != .running)
-            Toggle("Open at Login", isOn: Binding(get: { opensAtLogin }, set: setOpensAtLogin))
             VStack(alignment: .leading, spacing: 4) {
                 TextField("Relay", text: $relay, prompt: Text("None"))
                     .focused($relayIsFocused)
@@ -387,6 +247,12 @@ private struct OptionsSection: View {
                     .font(.caption)
                     .foregroundStyle(relayCaptionStyle)
             }
+        } header: {
+            Text("Macs")
+        } footer: {
+            Text("Turn off syncing for a Mac to exclude it from the sync circle. This is equivalent to taking the Mac offline should you ever decide to re-enable syncing at a later date.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .onAppear { relay = controller.relayAddress ?? "" }
     }
@@ -429,6 +295,129 @@ private struct OptionsSection: View {
         relayIsInvalid = !controller.setRelayAddress(relay)
         if !relayIsInvalid {
             relay = controller.relayAddress ?? ""
+        }
+    }
+}
+
+/// One of the account's other Macs.
+private struct PeerRow: View {
+    let peer: SyncController.PeerState
+    /// Whether this Mac's own sync switch is on.
+    let isThisMacEnabled: Bool
+    /// Switches syncing on or off for the Mac, on every Mac.
+    let setSyncingEnabled: @MainActor @Sendable (Bool) -> Void
+    /// Removes the Mac from the account's list.
+    let remove: () -> Void
+    /// Whether Remove from List is waiting for confirmation.
+    @State private var isConfirmingRemoval = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "desktopcomputer")
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(peer.name)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 0)
+            if peer.isSyncing {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+            }
+            Toggle("Sync \(peer.name)", isOn: syncingEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .help("Sync \(peer.name)")
+            Menu {
+                actions
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Options for \(peer.name)")
+        }
+        .contextMenu { actions }
+        .confirmationDialog("Remove \u{201C}\(peer.name)\u{201D} from the list?", isPresented: $isConfirmingRemoval) {
+            Button("Remove", role: .destructive, action: remove)
+        } message: {
+            Text("Use this for a Mac you sold or no longer use. If it’s still signed in to your Apple Account, it appears again, with syncing on or off as it was. To keep a lost Mac out for good, remove it from your Apple Account.")
+        }
+    }
+
+    /// The row's actions, in both its menu and its context menu.
+    @ViewBuilder private var actions: some View {
+        Button("Remove from List\u{2026}", role: .destructive) { isConfirmingRemoval = true }
+    }
+
+    /// The Mac's sync switch, which writes it for every Mac.
+    private var syncingEnabled: Binding<Bool> {
+        Binding(get: { peer.isSyncingEnabled }, set: setSyncingEnabled)
+    }
+
+    /// Whether the switches, as this Mac reads them, keep the two apart.
+    private var isSwitchedOff: Bool {
+        !peer.isSyncingEnabled || !isThisMacEnabled
+    }
+
+    private var statusColor: Color {
+        if isSwitchedOff {
+            return .secondary
+        }
+        return switch peer.connection {
+        case .connected: peer.lastError == nil ? .green : .orange
+        case .connecting: .yellow
+        case .switchedOff, .unreachable: .secondary
+        }
+    }
+
+    private var detail: String {
+        if !peer.isSyncingEnabled {
+            return "Syncing off"
+        }
+        if !isThisMacEnabled {
+            return "Syncing off for this Mac"
+        }
+        switch peer.connection {
+        case .connecting:
+            return "Connecting\u{2026}"
+        case .switchedOff:
+            return "Waiting for first sync\u{2026}"
+        case .unreachable(let reason):
+            return reason
+        case .connected(let path):
+            let route = path == .relay ? "Through relay" : "Local network"
+            if let error = peer.lastError {
+                return "\(route) · \(error)"
+            }
+            if let lastSynced = peer.lastSynced {
+                return "\(route) · Synced \(lastSynced.formatted(.relative(presentation: .named)))"
+            }
+            return route
+        }
+    }
+}
+
+/// Open at Login.
+private struct OptionsSection: View {
+    @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        Section("Options") {
+            Toggle("Open at Login", isOn: Binding(get: { opensAtLogin }, set: setOpensAtLogin))
         }
     }
 
@@ -556,4 +545,21 @@ private enum PreviewData {
         ],
         isSyncingEnabled: false
     ), updater: Updater())
+}
+
+#Preview("Macs") {
+    Form {
+        PeersSection(controller: .preview(
+            peers: [
+                SyncController.PeerState(id: "a", name: "Studio", connection: .connected(.direct), lastSynced: Date.now.addingTimeInterval(-90)),
+                SyncController.PeerState(id: "b", name: "Old MacBook Pro", connection: .switchedOff, isSyncingEnabled: false),
+                SyncController.PeerState(id: "c", name: "Mac mini", connection: .switchedOff),
+                SyncController.PeerState(id: "d", name: "New iMac", connection: .unreachable("Waiting for first sync\u{2026}")),
+            ],
+            relayAddress: "relay.bunch.dev:3340",
+            relayStatus: .registered
+        ))
+    }
+    .formStyle(.grouped)
+    .frame(width: 600, height: 520)
 }

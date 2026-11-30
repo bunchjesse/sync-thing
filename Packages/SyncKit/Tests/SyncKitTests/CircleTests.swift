@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import SyncKit
 
-/// Tests for how this Mac reads the account's Syncing Enabled switches.
+/// Tests for how this Mac reads the account's sync switches.
 struct CircleTests {
     /// A configuration no other test shares.
     private let configuration = RemoteAccessConfiguration(

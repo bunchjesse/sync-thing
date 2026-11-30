@@ -31,7 +31,7 @@ public struct SyncConfiguration: Sendable {
 ///
 /// Each Mac is both a host and a client, and syncs with every Mac in the
 /// account's ``CircleOfTrust``: every Mac in the iCloud Keychain registry
-/// whose Syncing Enabled switch is on, with no pairing step. As a host it
+/// whose sync switch is on, with no pairing step. As a host it
 /// serves its items to those Macs through ``RemoteHostService``. As a client
 /// it keeps a ``RemoteHostLink`` to every other Mac in the registry — found
 /// over Bonjour or at its published addresses, and through a relay when one
@@ -111,7 +111,7 @@ public final class SyncController {
         public var name: String
         /// How this Mac reaches it.
         public var connection: Connection
-        /// Whether its Syncing Enabled switch is on.
+        /// Whether its sync switch is on.
         public var isSyncingEnabled: Bool
         /// Whether a pull from it is under way.
         public var isSyncing: Bool
@@ -144,7 +144,7 @@ public final class SyncController {
     public private(set) var items: [ItemState] = []
     /// The account's other Macs, sorted by name.
     public private(set) var peers: [PeerState] = []
-    /// Whether this Mac's Syncing Enabled switch is on. While it's off this
+    /// Whether this Mac's sync switch is on. While it's off this
     /// Mac syncs with none of the others.
     public private(set) var isSyncingEnabled = true
     /// The relay this Mac registers with, as `host:port`, or nil for none.
@@ -203,7 +203,7 @@ public final class SyncController {
     /// The account's Macs and their switches, shared by the host service
     /// and every link.
     @ObservationIgnored private var circle: CircleOfTrust?
-    /// The endpoint IDs, this Mac's and its peers', whose Syncing Enabled
+    /// The endpoint IDs, this Mac's and its peers', whose sync
     /// switch was off at the last read.
     @ObservationIgnored private var excludedIDs: Set<String> = []
     @ObservationIgnored private var hostService: RemoteHostService?
@@ -375,7 +375,7 @@ public final class SyncController {
     }
 
     /// Pulls from every connected Mac now.
-    public func syncNow() {
+    private func syncNow() {
         for session in sessions.values {
             session.requestPull()
         }
@@ -415,14 +415,14 @@ public final class SyncController {
 
     // MARK: - Circle of trust
 
-    /// Switches this Mac's Syncing Enabled on or off, for every Mac on the
+    /// Switches syncing on or off for this Mac, for every Mac on the
     /// account. While it's off this Mac serves and pulls from none of them.
     public func setSyncingEnabled(_ enabled: Bool) async {
         guard let identity else { return }
         await writeSwitch(enabled, endpointID: identity.endpointID)
     }
 
-    /// Switches `peerID`'s Syncing Enabled on or off, for every Mac on the
+    /// Switches syncing on or off for `peerID`, for every Mac on the
     /// account. While it's off no Mac serves it or pulls from it.
     public func setSyncingEnabled(_ enabled: Bool, peerID: String) async {
         await writeSwitch(enabled, endpointID: peerID)
@@ -471,7 +471,7 @@ public final class SyncController {
                 excludedIDs = excluded
             }
         } catch {
-            Self.log.error("Couldn't read the Syncing Enabled switches: \(error.localizedDescription, privacy: .public)")
+            Self.log.error("Couldn't read the sync switches: \(error.localizedDescription, privacy: .public)")
         }
         let enabled = !excludedIDs.contains(identity.endpointID)
         if enabled != isSyncingEnabled {
@@ -855,7 +855,7 @@ final class PeerSession {
             state.connection = .switchedOff
         case .notRecognized:
             peer = nil
-            state.connection = .unreachable("Waiting for iCloud Keychain to reach \(state.name).")
+            state.connection = .unreachable("Waiting for first sync\u{2026}")
         case .localNetworkDenied:
             peer = nil
             state.connection = .unreachable("Local Network access is off for SyncThing.")
