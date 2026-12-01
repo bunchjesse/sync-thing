@@ -234,6 +234,10 @@ private struct PeersSection: View {
                     .font(.caption)
                     .foregroundStyle(relayCaptionStyle)
             }
+            if let circleError = controller.lastCircleError {
+                Label(circleError, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+            }
         }
         .onAppear { relay = controller.relayAddress ?? "" }
         Section {
@@ -266,6 +270,9 @@ private struct PeersSection: View {
         guard controller.relayAddress != nil else {
             return "Optional. A relay server lets your Macs reach each other from different networks."
         }
+        guard controller.isSyncingEnabled else {
+            return "Not registered while syncing is off for this Mac."
+        }
         return switch controller.relayStatus {
         case .off: "Relay off"
         case .connecting: "Connecting to the relay…"
@@ -279,7 +286,7 @@ private struct PeersSection: View {
         if relayIsInvalid {
             return .red
         }
-        if controller.relayAddress != nil, case .unavailable = controller.relayStatus {
+        if controller.relayAddress != nil, controller.isSyncingEnabled, case .unavailable = controller.relayStatus {
             return .orange
         }
         return .secondary

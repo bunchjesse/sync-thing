@@ -30,9 +30,11 @@ the Macs on one Apple Account. See `README.md` for the design.
   - `SyncController` — wires the engine to DeviceTunnel's `CircleOfTrust` and
     publishes UI state: the sync switches
     (`setSyncingEnabled(_:peerID:)`, `setSyncingEnabled(_:)`) and Remove from
-    List (`removeFromList(peerID:)`). After every registry read and switch
-    change it calls `applyCircle()`, which has the host service
-    (`enforceCircle()`) and every link (`circleChanged()`) act on the circle.
+    List (`removeFromList(peerID:)`). Registry refreshes read one
+    `CircleOfTrust.Snapshot`, switch flips re-read switches with
+    `readExcludedIDs()`, and both end in `enforceCircleOnComponents()`, which
+    has the host service (`enforceCircle()`) and every link (`circleChanged()`)
+    act on the circle.
 
 ## Building and testing
 

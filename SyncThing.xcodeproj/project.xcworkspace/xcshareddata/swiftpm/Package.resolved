@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/bunchjesse/device-tunnel.git",
       "state" : {
-        "revision" : "26f47dec7adf9f71dabd11dd4fced873f6c6c4ee",
-        "version" : "0.2.0"
+        "revision" : "528fa6bfe064b6f3657aa0b6de888f8a3630e097",
+        "version" : "0.3.0"
       }
     },
     {
@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/bunchjesse/rendezvous-relay.git",
       "state" : {
-        "revision" : "aeacd438166da6376c001d221f225de0c69e1628",
-        "version" : "0.1.2"
+        "revision" : "e3ee5a34f47c238ed08e70385dfcd05e8b5d7d71",
+        "version" : "0.1.3"
       }
     },
     {

@@ -153,6 +153,9 @@ public final class SyncController {
     public private(set) var relayStatus: RemoteNode.RelayStatus = .off
     /// The last error adding an item, for the UI to show once.
     public var lastAddError: String?
+    /// Last user-initiated switch or removal error, cleared on the next
+    /// successful action.
+    public private(set) var lastCircleError: String?
     /// Items whose copies here differ from the other Macs', waiting for
     /// ``answerJoin(_:)``.
     public private(set) var joinQuestion: JoinQuestion?
@@ -211,11 +214,12 @@ public final class SyncController {
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var pendingAnnounce: Task<Void, Never>?
     @ObservationIgnored private var pendingAddressPublish: Task<Void, Never>?
-    @ObservationIgnored private var lastPublish: Task<Void, Never>?
     @ObservationIgnored private var lastAnnouncedRefresh: ContinuousClock.Instant?
     @ObservationIgnored private var isRefreshingItems = false
     @ObservationIgnored private var needsItemsRefresh = false
     @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var hasReadCircle = false
+    @ObservationIgnored private var refreshGeneration = 0
 
     /// Creates a controller for `configuration`. Call ``start()`` to begin
     /// syncing.
@@ -288,7 +292,7 @@ public final class SyncController {
         do {
             let remote = configuration.remoteAccess
             let store = SystemKeychainStore(accessGroup: remote.keychainAccessGroup)
-            let identity = try await Self.offMain { try DeviceIdentity.loadOrCreate(store: store, configuration: remote) }
+            let identity = try await DeviceIdentity.loadOrCreateAsync(store: store, configuration: remote)
             self.identity = identity
             let engine = try SyncEngine(
                 macID: String(identity.endpointID.prefix(Self.macIDLength)),
@@ -319,31 +323,34 @@ public final class SyncController {
             let node = try await RemoteNode.start(identity: identity, configuration: remote, acceptingDevicesIn: circle.registry, preferredPort: storedPort)
             self.node = node
             node.setDialsThroughRelays(true)
-            node.setRelay(relayAddress)
             observe(node)
             startHostService(on: node, circle: circle, deviceName: configuration.deviceName)
 
             status = .running
             Self.log.notice("Syncing as \(identity.endpointID.prefix(12), privacy: .public)")
-            await publishThisMac()
+            // Read the circle before registering with the relay or publishing
+            // so a Mac that starts switched off never registers with the relay.
             await refreshPeers()
+            node.setRelay(hostedRelayAddress)
+            await publishThisMac()
             startTimers()
             await rescanAndAnnounce()
         } catch {
             Self.log.error("Syncing unavailable: \(error.localizedDescription, privacy: .public)")
             status = .unavailable(error.localizedDescription)
-            tearDown()
+            await tearDown()
         }
     }
 
     /// Stops everything ``start()`` started.
-    private func tearDown() {
+    private func tearDown() async {
         tasks.forEach { $0.cancel() }
         tasks = []
         sessions.values.forEach { $0.stop() }
         sessions = [:]
         watcher?.stop()
         server?.stop()
+        await node?.close()
         watcher = nil
         server = nil
         node = nil
@@ -408,9 +415,21 @@ public final class SyncController {
         if let configuration {
             defaults.set(canonical, forKey: Self.defaultsKey(Self.relayAddressKey, for: configuration))
         }
-        node?.setRelay(canonical)
-        Task { await publishThisMac() }
+        syncHostedRelay()
         return true
+    }
+
+    /// The relay this Mac registers with and publishes in its record: nil until
+    /// the circle has been read or while this Mac's own sync switch is off.
+    private var hostedRelayAddress: String? {
+        hasReadCircle && isSyncingEnabled ? relayAddress : nil
+    }
+
+    /// Registers this Mac with ``hostedRelayAddress`` and republishes its
+    /// record so peers see the change.
+    private func syncHostedRelay() {
+        node?.setRelay(hostedRelayAddress)
+        Task { await publishThisMac() }
     }
 
     // MARK: - Circle of trust
@@ -433,9 +452,18 @@ public final class SyncController {
     private func writeSwitch(_ enabled: Bool, endpointID: String) async {
         guard let circle else { return }
         do {
-            try await Self.offMain { try circle.setIncluded(enabled, endpointID: endpointID) }
+            try await circle.updateIncluded(enabled, endpointID: endpointID)
+            lastCircleError = nil
         } catch {
+            lastCircleError = error.localizedDescription
             Self.log.error("Couldn't switch \(endpointID.prefix(12), privacy: .public) \(enabled ? "on" : "off", privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        if !enabled {
+            if endpointID == identity?.endpointID {
+                await hostService?.disconnectAll()
+            } else {
+                await hostService?.disconnect(endpointID: endpointID)
+            }
         }
         await applyCircle()
     }
@@ -448,8 +476,10 @@ public final class SyncController {
     public func removeFromList(peerID: String) async {
         guard let circle else { return }
         do {
-            try await Self.offMain { try circle.remove(endpointID: peerID) }
+            try await circle.removeDevice(endpointID: peerID)
+            lastCircleError = nil
         } catch {
+            lastCircleError = error.localizedDescription
             Self.log.error("Couldn't remove \(peerID.prefix(12), privacy: .public): \(error.localizedDescription, privacy: .public)")
             return
         }
@@ -457,60 +487,77 @@ public final class SyncController {
         await refreshPeers()
     }
 
-    /// Re-reads the switches of this Mac and every linked one into the UI,
-    /// then has the host service and every link act on them: tunnels of
-    /// Macs that left the circle close, and links it kept out dial again
-    /// once both Macs are back in. A switch that can't be read shows as on
-    /// here, but the host service and links read it again and fail closed.
+    /// Re-reads the switches in one Keychain query, updates UI state and relay
+    /// registration, and has the host service and every link act on them.
     private func applyCircle() async {
-        guard let circle, let identity else { return }
-        let ids = [identity.endpointID] + sessions.keys
+        guard let circle else { return }
+        refreshGeneration += 1
+        let generation = refreshGeneration
         do {
-            let excluded = try await Self.offMain { try Self.switchedOff(ids, in: circle) }
-            if excluded != excludedIDs {
-                excludedIDs = excluded
-            }
+            let excluded = try await circle.readExcludedIDs()
+            guard generation == refreshGeneration else { return }
+            updateExcludedIDs(excluded)
         } catch {
             Self.log.error("Couldn't read the sync switches: \(error.localizedDescription, privacy: .public)")
         }
+        publishPeers()
+        await enforceCircleOnComponents()
+    }
+
+    /// Adopts `excluded` and updates hosted relay registration if this Mac's
+    /// own switch changed.
+    private func updateExcludedIDs(_ excluded: Set<String>) {
+        if excluded != excludedIDs {
+            excludedIDs = excluded
+        }
+        guard let identity else { return }
         let enabled = !excludedIDs.contains(identity.endpointID)
         if enabled != isSyncingEnabled {
             isSyncingEnabled = enabled
+            syncHostedRelay()
         }
-        publishPeers()
+    }
+
+    /// Has the host service and every peer link re-evaluate the circle.
+    private func enforceCircleOnComponents() async {
         await hostService?.enforceCircle()
         sessions.values.forEach { $0.circleChanged() }
     }
 
-    /// Which of `endpointIDs` are switched off in `circle`.
-    nonisolated static func switchedOff(_ endpointIDs: [String], in circle: CircleOfTrust) throws -> Set<String> {
-        Set(try endpointIDs.filter { try !circle.includes($0) })
-    }
-
     // MARK: - Peers
 
-    /// Re-reads the registry: links to Macs that joined, drops ones that
-    /// left, hands record changes to the links, and applies the circle. A
-    /// registry that no longer lists this Mac gets its record again.
+    /// Re-reads the registry and switches in one snapshot: links to Macs that
+    /// joined, drops ones that left, hands record changes to the links, and
+    /// enforces the circle. A registry that no longer lists this Mac gets its
+    /// record again.
     private func refreshPeers() async {
         guard let identity, let node, let engine, let circle else { return }
-        let read: (hosts: [DeviceRecord], isListed: Bool)
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let snapshot: CircleOfTrust.Snapshot
         do {
-            read = try await Self.offMain {
-                let records = try circle.registry.records()
-                let hosts = records.filter { $0.endpointID != identity.endpointID && $0.canHost && $0.platform == .macOS }
-                return (hosts, records.contains { $0.endpointID == identity.endpointID })
-            }
+            snapshot = try await circle.readSnapshot()
         } catch {
             // Fails whole; the next poll tries again.
             Self.log.error("Couldn't read the device registry: \(error.localizedDescription, privacy: .public)")
             return
         }
-        if !read.isListed {
+        guard generation == refreshGeneration else { return }
+
+        let wasReady = hasReadCircle
+        hasReadCircle = true
+        updateExcludedIDs(snapshot.excludedIDs)
+        if !wasReady {
+            syncHostedRelay()
+        }
+
+        if !snapshot.isListed(identity.endpointID) {
             Self.log.notice("The registry doesn't list this Mac; publishing it again")
             await publishThisMac()
+            guard generation == refreshGeneration else { return }
         }
-        let hosts = read.hosts
+        let hosts = snapshot.otherRecords(excluding: identity.endpointID)
+            .filter { $0.canHost && $0.platform == .macOS }
         let ids = Set(hosts.map(\.endpointID))
         for (id, session) in sessions where !ids.contains(id) {
             session.stop()
@@ -527,7 +574,8 @@ public final class SyncController {
                 session.start()
             }
         }
-        await applyCircle()
+        publishPeers()
+        await enforceCircleOnComponents()
     }
 
     private func publishPeers() {
@@ -712,9 +760,9 @@ public final class SyncController {
         }
     }
 
-    /// Writes this Mac's registry record, after any write already under way.
+    /// Writes this Mac's registry record, serialized through ``CircleOfTrust``.
     private func publishThisMac() async {
-        guard let configuration, let identity, let node, let registry = circle?.registry else { return }
+        guard let configuration, let identity, let node, let circle else { return }
         if let port = node.listeningPort {
             defaults.set(Int(port), forKey: Self.defaultsKey(Self.listeningPortKey, for: configuration))
         }
@@ -725,28 +773,12 @@ public final class SyncController {
             platform: .macOS,
             canHost: true,
             directAddresses: node.address(),
-            relayAddress: relayAddress
+            relayAddress: hostedRelayAddress
         )
-        let previous = lastPublish
-        let publish = Task {
-            await previous?.value
-            do {
-                try await Self.offMain { try registry.publish(record) }
-            } catch {
-                Self.log.error("Couldn't publish this Mac: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        lastPublish = publish
-        await publish.value
-    }
-
-    /// Runs blocking Keychain work off the main actor and the cooperative
-    /// thread pool.
-    private nonisolated static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try work() })
-            }
+        do {
+            try await circle.publish(record)
+        } catch {
+            Self.log.error("Couldn't publish this Mac: \(error.localizedDescription, privacy: .public)")
         }
     }
 }
