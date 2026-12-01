@@ -40,8 +40,7 @@ struct SyncStore: Sendable {
 
     /// Saves the index of `itemID`.
     func save(index: [String: FileRecord], itemID: String) throws {
-        let records = index.values.sorted { $0.path < $1.path }
-        try Self.encoder.encode(records).write(to: indexURL(itemID: itemID), options: .atomic)
+        try Self.encoder.encode(Array(index.values)).write(to: indexURL(itemID: itemID), options: .atomic)
     }
 
     /// Deletes the index of `itemID`.
@@ -66,7 +65,7 @@ struct SyncStore: Sendable {
     /// The file holding `itemID`'s index, named by a hash of the ID since
     /// the ID is a path.
     private func indexURL(itemID: String) -> URL {
-        let digest = SHA256.hash(data: Data(itemID.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        let digest = lowercaseHex(SHA256.hash(data: Data(itemID.utf8)).prefix(16))
         return indexesURL.appending(path: "\(digest).json")
     }
 

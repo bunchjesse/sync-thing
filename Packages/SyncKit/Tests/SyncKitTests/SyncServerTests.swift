@@ -264,6 +264,84 @@ struct SyncServerTests {
         #expect(malformed.count == 2)
         #expect(malformed.values.allSatisfy { $0.isComplete && $0.records.count == 2 })
     }
+
+    /// Over HTTP, `/v1/state` returns items and their current index positions
+    /// in one request; a follow-up idle pull skips `/v1/records` entirely,
+    /// and a later edit fetches only the changed item's delta.
+    @Test func idlePullOverHTTPSkipsRecordsViaSnapshot() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let studio = try TestMac(named: "studio", in: directory)
+        let laptop = try TestMac(named: "laptop", in: directory)
+        try studio.write("a", to: "Notes/a.txt")
+        try studio.write("b", to: "Docs/b.txt")
+        try await studio.engine.addItem(at: studio.url("Notes"))
+        try await studio.engine.addItem(at: studio.url("Docs"))
+        let (server, tokens, port) = try await serve(studio)
+        defer { server.stop() }
+        let peer = CountingHTTPPeer(base: HTTPSyncPeer(id: "studio", port: port, token: tokens.token(for: "laptop-id")))
+
+        let first = try await laptop.engine.pull(from: peer)
+        #expect(first.downloaded == 2)
+        #expect(peer.snapshotCalls == 1)
+        #expect(peer.recordsCalls == 2)
+
+        peer.resetCounts()
+        let idle = try await laptop.engine.pull(from: peer)
+        #expect(idle == SyncReport())
+        #expect(peer.snapshotCalls == 1)
+        #expect(peer.recordsCalls == 0)
+
+        try studio.write("a2", to: "Notes/a.txt", modified: .now.addingTimeInterval(5))
+        await studio.engine.rescanAll()
+        peer.resetCounts()
+        let second = try await laptop.engine.pull(from: peer)
+        #expect(second.downloaded == 1)
+        #expect(peer.snapshotCalls == 1)
+        #expect(peer.recordsCalls == 1)
+        #expect(laptop.read("Notes/a.txt") == "a2")
+    }
+}
+
+/// Counts `SyncPeer` requests made against an ``HTTPSyncPeer``.
+private final class CountingHTTPPeer: SyncPeer, @unchecked Sendable {
+    let base: HTTPSyncPeer
+    private let lock = NSLock()
+    private var _snapshotCalls = 0
+    private var _recordsCalls = 0
+
+    init(base: HTTPSyncPeer) {
+        self.base = base
+    }
+
+    var id: String { base.id }
+    var snapshotCalls: Int { lock.withLock { _snapshotCalls } }
+    var recordsCalls: Int { lock.withLock { _recordsCalls } }
+
+    func resetCounts() {
+        lock.withLock {
+            _snapshotCalls = 0
+            _recordsCalls = 0
+        }
+    }
+
+    func snapshot() async throws -> PeerSnapshot? {
+        lock.withLock { _snapshotCalls += 1 }
+        return try await base.snapshot()
+    }
+
+    func items() async throws -> [SyncItem] {
+        try await base.items()
+    }
+
+    func records(forItem itemID: String, after position: IndexPosition?) async throws -> RecordBatch? {
+        lock.withLock { _recordsCalls += 1 }
+        return try await base.records(forItem: itemID, after: position)
+    }
+
+    func download(itemID: String, path: String, to destination: URL) async throws {
+        try await base.download(itemID: itemID, path: path, to: destination)
+    }
 }
 
 /// An HTTP peer whose host revokes this Mac's token after the first

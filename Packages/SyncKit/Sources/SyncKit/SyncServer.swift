@@ -1,6 +1,7 @@
 import Foundation
 import Hummingbird
 import NIOCore
+import NIOPosix
 import os
 import Synchronization
 
@@ -14,6 +15,7 @@ import Synchronization
 ///
 /// | Request | Response |
 /// |---------|----------|
+/// | `GET /v1/state` | A ``PeerSnapshot`` of every item and the current ``IndexPosition`` of each servable one |
 /// | `GET /v1/items` | Every ``SyncItem``, including removed ones |
 /// | `GET /v1/records?item=<id>[&index=<index>&after=<sequence>]` | A ``RecordBatch`` of the item's ``FileRecord``s — only those changed after the ``IndexPosition`` given, when it is in the current index — or 404 when the item isn't synced here, is missing, or is held for a ``JoinChoice`` |
 /// | `GET /v1/file?item=<id>&path=<path>` | The file's contents, or 404 when the records would be |
@@ -33,6 +35,13 @@ final class SyncServer: Sendable {
     private let state = Mutex(State())
 
     private static let log = Logger(subsystem: "dev.bunch.SyncKit", category: "server")
+    /// Shared JSON encoder for API responses.
+    private static let encoder = JSONEncoder()
+    /// A single event loop thread serves all loopback HTTP traffic, avoiding
+    /// SwiftNIO's per-core singleton thread pool.
+    private static let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+    /// Chunk size used when streaming files over loopback HTTP.
+    private static let fileChunkSize = 128 * 1024
 
     /// Creates a server for `engine`, authorizing requests with `tokens`.
     /// `onPeerChanged` receives the endpoint ID of a Mac that says it has
@@ -51,6 +60,9 @@ final class SyncServer: Sendable {
         let engine = engine
         let onPeerChanged = onPeerChanged
 
+        router.get("v1/state") { _, _ in
+            try Self.json(await engine.serveSnapshot())
+        }
         router.get("v1/items") { _, _ in
             try Self.json(await engine.allItems())
         }
@@ -68,13 +80,13 @@ final class SyncServer: Sendable {
             }
             return try Self.json(batch)
         }
-        router.get("v1/file") { request, context in
+        router.get("v1/file") { request, _ in
             guard let itemID = request.uri.queryParameters["item"].map(String.init),
                   let path = request.uri.queryParameters["path"].map(String.init),
                   let url = await engine.servableFile(itemID: itemID, path: path) else {
                 throw HTTPError(.notFound)
             }
-            let body = try await FileIO().loadFile(path: url.path(percentEncoded: false), context: context)
+            let body = try await Self.streamFile(at: url)
             return Response(status: .ok, headers: [.contentType: "application/octet-stream"], body: body)
         }
         router.post("v1/changed") { _, context in
@@ -91,7 +103,8 @@ final class SyncServer: Sendable {
             onServerRunning: { channel in
                 continuation.yield(UInt16(channel.localAddress?.port ?? 0))
                 continuation.finish()
-            }
+            },
+            eventLoopGroupProvider: .shared(Self.eventLoopGroup)
         )
         let task = Task { [weak self] in
             do {
@@ -121,12 +134,66 @@ final class SyncServer: Sendable {
     }
 
     private static func json(_ value: some Encodable) throws -> Response {
-        let data = try JSONEncoder().encode(value)
+        let data = try encoder.encode(value)
         return Response(
             status: .ok,
             headers: [.contentType: "application/json"],
             body: .init(byteBuffer: ByteBuffer(data: data))
         )
+    }
+
+    /// Opens `url` without following a leaf symlink and streams up to its
+    /// declared `Content-Length` on `SyncEngine.onIOQueue` so file transfers
+    /// never wake SwiftNIO's per-core file thread pool.
+    private static func streamFile(at url: URL) async throws -> ResponseBody {
+        let opened: (handle: FileHandle, size: Int)
+        do {
+            opened = try await SyncEngine.onIOQueue {
+                let fd = url.path(percentEncoded: false).withCString { cPath in
+                    open(cPath, O_RDONLY | O_NOFOLLOW)
+                }
+                guard fd >= 0 else {
+                    let err = errno
+                    if err == ENOENT || err == ENOTDIR || err == ELOOP || err == EACCES {
+                        throw HTTPError(.notFound)
+                    }
+                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+                }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                var info = stat()
+                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                    try? handle.close()
+                    throw HTTPError(.notFound)
+                }
+                return (handle, Int(info.st_size))
+            }
+        } catch let error as HTTPError {
+            throw error
+        } catch {
+            throw HTTPError(.internalServerError)
+        }
+
+        let handle = opened.handle
+        guard opened.size > 0 else {
+            try? handle.close()
+            return ResponseBody()
+        }
+        let chunkSize = fileChunkSize
+        let totalSize = opened.size
+        return ResponseBody(contentLength: totalSize) { writer in
+            defer { try? handle.close() }
+            var remaining = totalSize
+            while remaining > 0 {
+                let toRead = min(chunkSize, remaining)
+                let chunk = try await SyncEngine.onIOQueue {
+                    try handle.read(upToCount: toRead)
+                }
+                guard let chunk, !chunk.isEmpty else { break }
+                remaining -= chunk.count
+                try await writer.write(ByteBuffer(data: chunk))
+            }
+            try await writer.finish(nil)
+        }
     }
 }
 
@@ -147,7 +214,7 @@ final class SyncTokens: Sendable {
             var bytes = [UInt8](repeating: 0, count: 32)
             let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
             precondition(status == errSecSuccess, "The system random number generator failed")
-            let token = bytes.map { String(format: "%02x", $0) }.joined()
+            let token = lowercaseHex(bytes)
             tokens[token] = endpointID
             return token
         }

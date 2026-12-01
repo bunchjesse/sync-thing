@@ -44,7 +44,8 @@ this Mac and each of the others, and set the relay and Open at Login.
   connects, when that Mac says it changed (`POST /v1/changed`), and every
   minute. A pull asks only for what changed since the last one; a Mac that
   relaunched sends its whole index once. Changes on disk are picked up with
-  FSEvents, plus a full rescan at launch, on wake, and every ten minutes.
+  FSEvents for folders and kqueue watchers for single files, plus a full rescan
+  at launch, on wake, and every ten minutes.
 - **Conflicts** are decided by what each Mac had seen, not by clocks. Every
   file's version is a version vector: a counter per Mac that changed it. An
   edit made after seeing another Mac's replaces it, whatever the modification

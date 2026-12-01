@@ -110,11 +110,32 @@ private struct RecentFileItem: View {
         }
     }
 
+    /// Bounded cache of menu-sized Finder icons keyed by file path.
+    @MainActor
+    private enum IconCache {
+        private static let limit = 64
+        private static var icons: [String: NSImage] = [:]
+
+        /// Returns the cached Finder icon for `url`, clearing the cache whole
+        /// once it reaches `limit` entries so memory stays bounded.
+        static func icon(for url: URL) -> NSImage {
+            let path = url.path(percentEncoded: false)
+            if let cached = icons[path] {
+                return cached
+            }
+            if icons.count >= limit {
+                icons.removeAll(keepingCapacity: true)
+            }
+            let image = NSWorkspace.shared.icon(forFile: path)
+            image.size = NSSize(width: 16, height: 16)
+            icons[path] = image
+            return image
+        }
+    }
+
     /// The file's Finder icon, at menu size.
     private var icon: NSImage {
-        let icon = NSWorkspace.shared.icon(forFile: file.url.path(percentEncoded: false))
-        icon.size = NSSize(width: 16, height: 16)
-        return icon
+        IconCache.icon(for: file.url)
     }
 
     /// The folder the file is in, and when it changed: the time for today,

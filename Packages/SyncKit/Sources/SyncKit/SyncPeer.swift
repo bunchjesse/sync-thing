@@ -21,6 +21,33 @@ public protocol SyncPeer: Sendable {
     /// Downloads the file at `path` in `itemID` to `destination`, which
     /// must not exist yet.
     func download(itemID: String, path: String, to destination: URL) async throws
+
+    /// The peer's item list and current index position for every item it is
+    /// serving, or nil when the peer serves items and records separately.
+    func snapshot() async throws -> PeerSnapshot?
+}
+
+public extension SyncPeer {
+    /// Returns `nil` by default so ``SyncEngine/pull(from:onActivity:)`` falls
+    /// back to calling ``items()`` and ``records(forItem:after:)`` per item.
+    func snapshot() async throws -> PeerSnapshot? {
+        nil
+    }
+}
+
+/// A peer's item list together with the current ``IndexPosition`` of every
+/// item it is serving, letting an idle pull check all items in one request.
+public struct PeerSnapshot: Codable, Sendable, Equatable {
+    /// Every item the peer knows, including removed ones.
+    public var items: [SyncItem]
+    /// The current position of each item the peer is serving right now.
+    public var positions: [String: IndexPosition]
+
+    /// Creates a snapshot.
+    public init(items: [SyncItem], positions: [String: IndexPosition]) {
+        self.items = items
+        self.positions = positions
+    }
 }
 
 /// A point in one Mac's index of one item.

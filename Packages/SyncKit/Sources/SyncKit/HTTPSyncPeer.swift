@@ -37,9 +37,17 @@ struct HTTPSyncPeer: SyncPeer {
         return URLSession(configuration: configuration, delegate: RefusesRedirects(), delegateQueue: nil)
     }()
 
+    private static let decoder = JSONDecoder()
+
+    func snapshot() async throws -> PeerSnapshot? {
+        let (data, response) = try await send(request(path: "v1/state"), allowing: [404])
+        guard response.statusCode != 404 else { return nil }
+        return try Self.decoder.decode(PeerSnapshot.self, from: data)
+    }
+
     func items() async throws -> [SyncItem] {
         let (data, _) = try await send(request(path: "v1/items"))
-        return try JSONDecoder().decode([SyncItem].self, from: data)
+        return try Self.decoder.decode([SyncItem].self, from: data)
     }
 
     func records(forItem itemID: String, after position: IndexPosition?) async throws -> RecordBatch? {
@@ -50,7 +58,7 @@ struct HTTPSyncPeer: SyncPeer {
         }
         let (data, response) = try await send(request(path: "v1/records", query: query), allowing: [404])
         guard response.statusCode != 404 else { return nil }
-        return try JSONDecoder().decode(RecordBatch.self, from: data)
+        return try Self.decoder.decode(RecordBatch.self, from: data)
     }
 
     func download(itemID: String, path: String, to destination: URL) async throws {

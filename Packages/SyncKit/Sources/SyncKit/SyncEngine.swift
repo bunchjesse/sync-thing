@@ -4,9 +4,9 @@ import os
 /// One Mac's side of syncing: the item list, each item's index, and the
 /// rules for pulling a peer's changes onto disk.
 ///
-/// The engine never pushes. ``pull(from:)`` brings over whatever a peer has
-/// that came after this Mac's version of a path (``VersionVector``), and
-/// the peer pulls from this Mac in turn when told something changed
+/// The engine never pushes. ``pull(from:onActivity:)`` brings over whatever a
+/// peer has that came after this Mac's version of a path (``VersionVector``),
+/// and the peer pulls from this Mac in turn when told something changed
 /// (``Event``). When the two changed a path concurrently, only the Mac
 /// whose version loses the conflict does anything: its copy goes to the
 /// Trash and it takes the winner's. An item that reaches a copy this Mac
@@ -14,8 +14,9 @@ import os
 /// answers ``joinQuestion()``.
 ///
 /// A pull asks only for what changed in the peer's index since the last
-/// one (``IndexPosition``), and plans against the peer's whole index as
-/// last seen, so a path that couldn't sync last time is tried again.
+/// one (``IndexPosition``), and retains every peer record not yet converged
+/// with this Mac (plus anything deferred or incomplete), so a path that
+/// couldn't sync last time is tried again.
 ///
 /// Scanning, hashing, and downloading run off the actor, so it can take
 /// other calls meanwhile; every change to an index is therefore checked
@@ -52,7 +53,7 @@ public actor SyncEngine {
     /// Where each index is, for peers asking what changed since they last
     /// pulled.
     private var positions: [String: IndexState] = [:]
-    /// Each peer's index of each item as last pulled, by peer and item.
+    /// Each peer's cached position and non-converged records for each item.
     private var remoteIndexes: [String: [String: RemoteIndex]] = [:]
     /// Bumped on every change to an item's index, so a scan that ran while
     /// a pull changed the index knows its result is stale.
@@ -70,6 +71,8 @@ public actor SyncEngine {
 
     private static let log = Logger(subsystem: "dev.bunch.SyncKit", category: "engine")
     private static let ioQueue = DispatchQueue(label: "dev.bunch.SyncKit.io", qos: .utility, attributes: .concurrent)
+    /// Serializes index saves off the actor so writes always land in commit order.
+    private static let saveQueue = DispatchQueue(label: "dev.bunch.SyncKit.save", qos: .utility)
 
     /// Creates an engine for the Mac `macID` names, keeping its state in
     /// `stateDirectory`.
@@ -139,28 +142,115 @@ public actor SyncEngine {
         indexes[itemID]?.values.count { $0.kind == .file && !$0.isDeleted } ?? 0
     }
 
+    /// Everything ``SyncController`` publishes for items in one actor hop.
+    struct UISnapshot: Sendable {
+        let items: [SyncController.ItemState]
+        let joinQuestion: JoinQuestion?
+        let recentFiles: [RecentFile]
+    }
+
+    /// Returns the item list, join question, and recent files together in one
+    /// actor call.
+    func uiSnapshot(recentFileLimit: Int) -> UISnapshot {
+        let active = activeItems()
+        var states: [SyncController.ItemState] = []
+        states.reserveCapacity(active.count)
+        for item in active {
+            states.append(SyncController.ItemState(
+                id: item.id,
+                kind: item.kind,
+                url: url(for: item),
+                isMissing: missingRoots.contains(item.id),
+                fileCount: fileCount(item.id),
+                isAwaitingChoice: awaitingChoice.contains(item.id)
+            ))
+        }
+        return UISnapshot(
+            items: states,
+            joinQuestion: joinQuestion(),
+            recentFiles: recentFiles(limit: recentFileLimit, active: active)
+        )
+    }
+
+    /// Drops cached remote state for a peer that left the sync circle.
+    public func forgetPeer(_ peerID: String) {
+        remoteIndexes[peerID] = nil
+    }
+
     /// The `limit` synced files that changed most recently, here or on
     /// another Mac, newest first. Items that are paused or wait for a
     /// ``JoinChoice`` are left out, as are files reached through a link.
     public func recentFiles(limit: Int) -> [RecentFile] {
-        let files = activeItems()
-            .filter { !missingRoots.contains($0.id) && !awaitingChoice.contains($0.id) }
-            .flatMap { item in
-                (indexes[item.id] ?? [:]).values
-                    .filter { $0.kind == .file && !$0.isDeleted }
-                    .map { (item: item, record: $0) }
-            }
-        let newestFirst = files.sorted { lhs, rhs in
+        recentFiles(limit: limit, active: activeItems())
+    }
+
+    /// Picks the newest `limit` live files across `active` items using a
+    /// bounded candidate window, falling back to sorting all files only if
+    /// enough top candidates are reached through symbolic links.
+    private func recentFiles(limit: Int, active: [SyncItem]) -> [RecentFile] {
+        guard limit > 0 else { return [] }
+        let eligible = active.filter { !missingRoots.contains($0.id) && !awaitingChoice.contains($0.id) }
+        let candidateLimit = max(limit * 2, limit + 8)
+        var top: [(item: SyncItem, record: FileRecord)] = []
+        top.reserveCapacity(candidateLimit + 1)
+        var totalFiles = 0
+
+        @inline(__always)
+        func comesBefore(_ lhs: (item: SyncItem, record: FileRecord), _ rhs: (item: SyncItem, record: FileRecord)) -> Bool {
             if lhs.record.changed != rhs.record.changed { return lhs.record.changed > rhs.record.changed }
-            return (lhs.item.id, lhs.record.path) < (rhs.item.id, rhs.record.path)
+            if lhs.item.id != rhs.item.id { return lhs.item.id < rhs.item.id }
+            return lhs.record.path < rhs.record.path
         }
-        var recent: [RecentFile] = []
-        for (item, record) in newestFirst where recent.count < limit {
-            let file = fileURL(in: item, path: record.path)
-            guard Self.hasNoLinks(below: url(for: item), to: file, includingTarget: true) else { continue }
-            recent.append(RecentFile(url: file, changed: Date(syncTimestamp: record.changed)))
+
+        func forEachLiveFile(_ visit: (SyncItem, FileRecord) -> Void) {
+            for item in eligible {
+                guard let index = indexes[item.id] else { continue }
+                for record in index.values where record.kind == .file && !record.isDeleted {
+                    visit(item, record)
+                }
+            }
         }
-        return recent
+
+        func collectRecent(from candidates: [(item: SyncItem, record: FileRecord)]) -> [RecentFile] {
+            var recent: [RecentFile] = []
+            recent.reserveCapacity(limit)
+            for (item, record) in candidates where recent.count < limit {
+                let file = fileURL(in: item, path: record.path)
+                guard Self.hasNoLinks(below: url(for: item), to: file, includingTarget: true) else { continue }
+                recent.append(RecentFile(url: file, changed: Date(syncTimestamp: record.changed)))
+            }
+            return recent
+        }
+
+        forEachLiveFile { item, record in
+            totalFiles += 1
+            let candidate = (item: item, record: record)
+            if top.count == candidateLimit && !comesBefore(candidate, top[candidateLimit - 1]) {
+                return
+            }
+            var insertAt = top.count
+            while insertAt > 0 && comesBefore(candidate, top[insertAt - 1]) {
+                insertAt -= 1
+            }
+            top.insert(candidate, at: insertAt)
+            if top.count > candidateLimit {
+                top.removeLast()
+            }
+        }
+
+        let recent = collectRecent(from: top)
+        if recent.count == limit || totalFiles <= candidateLimit {
+            return recent
+        }
+
+        // Some of the top candidates were reached through links; fall back to sorting every file.
+        var all: [(item: SyncItem, record: FileRecord)] = []
+        all.reserveCapacity(totalFiles)
+        forEachLiveFile { item, record in
+            all.append((item: item, record: record))
+        }
+        all.sort(by: comesBefore)
+        return collectRecent(from: all)
     }
 
     /// Where `item` lives on this Mac.
@@ -320,7 +410,9 @@ public actor SyncEngine {
         generations[itemID, default: 0] += 1
         missingRoots.remove(itemID)
         dirtyIndexes.remove(itemID)
-        store.removeIndex(itemID: itemID)
+        Self.saveQueue.sync {
+            store.removeIndex(itemID: itemID)
+        }
         peerRecords[itemID] = nil
         if awaitingChoice.remove(itemID) != nil {
             saveAwaitingChoice()
@@ -395,7 +487,7 @@ public actor SyncEngine {
             }
         } while rescanRequested.contains(itemID)
 
-        flush(itemID)
+        await flushAsync(itemID)
         if changed {
             observer?(.filesChanged(itemID: itemID))
         }
@@ -414,6 +506,21 @@ public actor SyncEngine {
 
     // MARK: - Serving
 
+    /// Every item and the current ``IndexPosition`` of every item this Mac is
+    /// currently serving, so a peer can check all items in a single request.
+    public func serveSnapshot() -> PeerSnapshot {
+        var servable: [String: IndexPosition] = [:]
+        servable.reserveCapacity(positions.count)
+        for (itemID, state) in positions {
+            guard items[itemID]?.isRemoved == false,
+                  !missingRoots.contains(itemID),
+                  !awaitingChoice.contains(itemID),
+                  indexes[itemID] != nil else { continue }
+            servable[itemID] = IndexPosition(index: state.id, sequence: state.sequence)
+        }
+        return PeerSnapshot(items: allItems(), positions: servable)
+    }
+
     /// This Mac's index of `itemID`, for a peer to pull: the records that
     /// changed after `position` when it is in the current index, otherwise
     /// all of them. Nil while the item isn't synced here, its root is
@@ -423,6 +530,9 @@ public actor SyncEngine {
               let index = indexes[itemID], let state = positions[itemID] else { return nil }
         let current = IndexPosition(index: state.id, sequence: state.sequence)
         if let position, position.index == state.id, position.sequence <= state.sequence {
+            if position.sequence == state.sequence {
+                return RecordBatch(position: current, isComplete: false, records: [])
+            }
             let changed = index.values.filter { state.sequences[$0.path, default: 0] > position.sequence }
             return RecordBatch(position: current, isComplete: false, records: changed.sorted { $0.path < $1.path })
         }
@@ -449,9 +559,34 @@ public actor SyncEngine {
     /// later versions of, or versions that win a conflict. Throws when the
     /// peer can't be reached; a single path that fails is counted in the
     /// report and tried again next time.
-    public func pull(from peer: some SyncPeer) async throws -> SyncReport {
+    ///
+    /// When provided, `onActivity` is called once a pull finds actual work to
+    /// fetch or apply, allowing the UI to stay idle during empty polls.
+    public func pull(from peer: some SyncPeer, onActivity: (@Sendable () -> Void)? = nil) async throws -> SyncReport {
         var report = SyncReport()
-        for item in mergeItems(try await peer.items()) {
+        var reportedActivity = false
+        let markActive = {
+            if !reportedActivity {
+                reportedActivity = true
+                onActivity?()
+            }
+        }
+
+        let peerItems: [SyncItem]
+        let peerPositions: [String: IndexPosition]?
+        if let snapshot = try await peer.snapshot() {
+            peerItems = snapshot.items
+            peerPositions = snapshot.positions
+        } else {
+            peerItems = try await peer.items()
+            peerPositions = nil
+        }
+
+        let addedItems = mergeItems(peerItems)
+        if !addedItems.isEmpty {
+            markActive()
+        }
+        for item in addedItems {
             await rescan(itemID: item.id)
         }
         for item in activeItems() {
@@ -459,27 +594,80 @@ public actor SyncEngine {
                 await rescan(itemID: item.id)
             }
             guard indexes[item.id] != nil, !missingRoots.contains(item.id) else { continue }
-            guard let remote = try await remoteIndex(of: item, from: peer) else { continue }
-            if awaitingChoice.contains(item.id), !hold(item, remote: remote) { continue }
-            try await pull(item, records: remote, from: peer, into: &report)
+            guard let fetch = try await remoteIndex(of: item, from: peer, advertisedPositions: peerPositions) else { continue }
+            if fetch.hasNewRemoteRecords {
+                markActive()
+            }
+            if awaitingChoice.contains(item.id) {
+                if !hold(item, remote: fetch.records) { continue }
+            } else if fetch.canSkipPlan {
+                continue
+            }
+            let outcome = try await pull(item, records: fetch.records, from: peer, into: &report, markActive: markActive)
+            pruneRemoteIndex(for: item.id, peerID: peer.id, outcome: outcome)
         }
         return report
     }
 
-    /// `peer`'s whole index of `item`: the one the last pull from it saw,
-    /// brought up to date with what changed since, or a new one when the
-    /// peer started its index afresh. Only records at safe paths are kept.
-    /// Nil when the peer isn't syncing the item, or sends changes to an
-    /// index this Mac never saw, after which the next pull asks for all of
-    /// it.
-    private func remoteIndex(of item: SyncItem, from peer: some SyncPeer) async throws -> [FileRecord]? {
+    /// Result of refreshing one item's cached peer index.
+    private struct RemoteFetch {
+        /// Peer records to consider when planning or holding this item.
+        let records: [String: FileRecord]
+        /// Whether this fetch brought new or changed peer records.
+        let hasNewRemoteRecords: Bool
+        /// Whether the cached index is settled and planning can be skipped.
+        let canSkipPlan: Bool
+    }
+
+    /// How a peer's record should be handled against this Mac's current record.
+    private enum PeerRecordDisposition {
+        /// Permanently ignored or already expired; safe to drop from cache.
+        case drop
+        /// Ahead of this Mac's clock skew limit; keep cached for a later pull.
+        case deferUntilClockAdvances
+        /// Plausible and live (or an active tombstone); compare versions.
+        case evaluate
+    }
+
+    /// `peer`'s pending records for `item`: reused without calling
+    /// `peer.records(forItem:after:)` when `advertisedPositions` matches this
+    /// Mac's cached position, otherwise updated from `peer`. Nil when `peer`
+    /// isn't syncing the item, omits it from `advertisedPositions`, or sends
+    /// changes to an index this Mac never saw. Only records at safe paths are
+    /// kept.
+    private func remoteIndex(
+        of item: SyncItem,
+        from peer: some SyncPeer,
+        advertisedPositions: [String: IndexPosition]?
+    ) async throws -> RemoteFetch? {
         let known = remoteIndexes[peer.id]?[item.id]
+
+        if let advertisedPositions {
+            guard let advertised = advertisedPositions[item.id],
+                  advertised.index.utf8.count <= Self.maximumIndexIDLength else {
+                remoteIndexes[peer.id]?[item.id] = nil
+                return nil
+            }
+            if let known, known.position == advertised {
+                return RemoteFetch(records: known.records, hasNewRemoteRecords: false, canSkipPlan: known.isSettled)
+            }
+        }
+
         let batch = try await peer.records(forItem: item.id, after: known?.position)
         guard let batch, items[item.id]?.isRemoved == false, batch.position.index.utf8.count <= Self.maximumIndexIDLength else {
             remoteIndexes[peer.id]?[item.id] = nil
             return nil
         }
+
+        if !batch.isComplete, batch.records.isEmpty, let known, known.position.index == batch.position.index {
+            var updated = known
+            updated.position = batch.position
+            remoteIndexes[peer.id, default: [:]][item.id] = updated
+            return RemoteFetch(records: updated.records, hasNewRemoteRecords: false, canSkipPlan: updated.isSettled)
+        }
+
         var records: [String: FileRecord] = [:]
+        var hasIncompleteWork = false
         if !batch.isComplete {
             guard let known, known.position.index == batch.position.index else {
                 Self.log.error("Ignoring changes to an index of \(item.id, privacy: .private) this Mac never saw")
@@ -487,12 +675,83 @@ public actor SyncEngine {
                 return nil
             }
             records = known.records
+            hasIncompleteWork = known.hasIncompleteWork
         }
         for record in batch.records where Self.isSafe(path: record.path, in: item) {
             records[record.path] = record
         }
-        remoteIndexes[peer.id, default: [:]][item.id] = RemoteIndex(position: batch.position, records: records)
-        return records.values.sorted { $0.path < $1.path }
+        remoteIndexes[peer.id, default: [:]][item.id] = RemoteIndex(
+            position: batch.position,
+            records: records,
+            hasIncompleteWork: hasIncompleteWork
+        )
+        return RemoteFetch(records: records, hasNewRemoteRecords: !batch.records.isEmpty, canSkipPlan: false)
+    }
+
+    /// Classifies `record` using the shared plausibility and tombstone-expiry
+    /// rules so ``plan(_:remote:)`` and ``pruneRemoteIndex(for:peerID:outcome:)``
+    /// stay in agreement.
+    private static func disposition(of record: FileRecord, against current: FileRecord?, now: SyncTimestamp) -> PeerRecordDisposition {
+        if !isPlausible(record, now: now) {
+            return couldBecomePlausibleLater(record, now: now) ? .deferUntilClockAdvances : .drop
+        }
+        let isExpired = record.isDeleted && now - record.changed >= FileScanner.tombstoneLifetime
+        if isExpired, current?.isDeleted != false {
+            return .drop
+        }
+        return .evaluate
+    }
+
+    /// Drops records from `remoteIndexes[peerID][itemID]` that this Mac has
+    /// already converged past, so steady-state memory does not duplicate the
+    /// full index for every peer. Pending downloads and unmerged concurrent
+    /// records are retained for retries and conflict convergence.
+    private func pruneRemoteIndex(for itemID: String, peerID: String, outcome: PullOutcome) {
+        guard !awaitingChoice.contains(itemID),
+              var remote = remoteIndexes[peerID]?[itemID],
+              let local = indexes[itemID] else { return }
+
+        let now = Date().syncTimestamp
+        var kept: [String: FileRecord] = [:]
+        var hasDeferred = outcome.hasDeferredRecords
+        for (path, record) in remote.records {
+            let current = local[path]
+            switch Self.disposition(of: record, against: current, now: now) {
+            case .drop:
+                continue
+            case .deferUntilClockAdvances:
+                kept[path] = record
+                hasDeferred = true
+                continue
+            case .evaluate:
+                break
+            }
+            if let current {
+                switch record.version.compare(to: current.version) {
+                case .before:
+                    continue
+                case .equal:
+                    if record.hasSameContent(as: current) && !record.winsConflict(over: current) {
+                        continue
+                    }
+                case .after, .concurrent:
+                    break
+                }
+            }
+            kept[path] = record
+        }
+
+        remote.records = kept
+        remote.hasIncompleteWork = outcome.hadIncompleteAction || hasDeferred
+        remoteIndexes[peerID]?[itemID] = remote
+    }
+
+    /// Whether an implausible record could become plausible later once the
+    /// local clock advances past `maximumClockSkew`.
+    private static func couldBecomePlausibleLater(_ record: FileRecord, now: SyncTimestamp) -> Bool {
+        guard record.size >= 0 else { return false }
+        let limit = now + maximumClockSkew
+        return record.changed > limit || record.version.counters.values.contains { $0 > limit }
     }
 
     /// The longest index ID a peer may give; this Mac's are UUIDs.
@@ -533,10 +792,11 @@ public actor SyncEngine {
     /// record that wins, and every version seen. Returns whether the item
     /// can sync now — when this Mac has nothing the others lack, there is
     /// nothing to choose, and their copy is taken.
-    private func hold(_ item: SyncItem, remote: [FileRecord]) -> Bool {
+    private func hold(_ item: SyncItem, remote: [String: FileRecord]) -> Bool {
         var peers = peerRecords[item.id] ?? PeerIndex()
         let previous = peers
-        for record in Self.admissible(remote, in: item) {
+        let now = Date().syncTimestamp
+        for record in remote.values where Self.isSafe(path: record.path, in: item) && Self.isPlausible(record, now: now) {
             peers.seen[record.path] = (peers.seen[record.path] ?? VersionVector()).merged(with: record.version)
             if peers.winners[record.path].map(record.supersedes) ?? true {
                 peers.winners[record.path] = record
@@ -665,20 +925,12 @@ public actor SyncEngine {
         return true
     }
 
-    /// The records in a peer's `remote` index of `item` that this Mac will
-    /// consider: those with safe paths and plausible sizes, versions, and
-    /// timestamps.
-    private static func admissible(_ remote: [FileRecord], in item: SyncItem) -> [FileRecord] {
-        let now = Date().syncTimestamp
-        return remote.filter { isSafe(path: $0.path, in: item) && isPlausible($0, now: now) }
-    }
-
-    /// Makes `index` `itemID`'s index, to be saved by the next ``flush(_:)``,
-    /// and marks scans that started before it stale. `paths` are the ones
-    /// that differ from the index it replaces; each is numbered as the
-    /// index's next change, for peers asking what changed. A path that left
-    /// the index — which a peer asking for changes would never hear of —
-    /// starts a new index instead, which peers pull whole.
+    /// Makes `index` `itemID`'s index, to be saved by the next ``flush(_:)``
+    /// or ``flushAsync(_:)``, and marks scans that started before it stale.
+    /// `paths` are the ones that differ from the index it replaces; each is
+    /// numbered as the index's next change, for peers asking what changed. A
+    /// path that left the index — which a peer asking for changes would never
+    /// hear of — starts a new index instead, which peers pull whole.
     private func commit(_ index: [String: FileRecord], for itemID: String, changing paths: some Collection<String>) {
         let previous = indexes[itemID]
         indexes[itemID] = index
@@ -697,8 +949,17 @@ public actor SyncEngine {
 
     /// The paths whose records differ between `old` and `new`, including
     /// those only one has.
-    private static func changedPaths(from old: [String: FileRecord], to new: [String: FileRecord]) -> Set<String> {
-        Set(old.keys).union(new.keys).filter { old[$0] != new[$0] }
+    private static func changedPaths(from old: [String: FileRecord], to new: [String: FileRecord]) -> [String] {
+        var changed: [String] = []
+        for (path, newRecord) in new {
+            if old[path] != newRecord {
+                changed.append(path)
+            }
+        }
+        for path in old.keys where new[path] == nil {
+            changed.append(path)
+        }
+        return changed
     }
 
     /// Where one of this Mac's indexes is: an ID for this run of it, and
@@ -714,12 +975,23 @@ public actor SyncEngine {
         var sequences: [String: Int64] = [:]
     }
 
-    /// A peer's index of one item, as this Mac last pulled it.
+    /// A peer's pending index state for one item, as this Mac last pulled it.
     private struct RemoteIndex {
         /// Where the peer's index was.
-        let position: IndexPosition
-        /// Its records, by path.
-        let records: [String: FileRecord]
+        var position: IndexPosition
+        /// Records not yet converged with this Mac (or all records while held).
+        var records: [String: FileRecord]
+        /// Whether the last pull left failed/skipped actions or deferred records.
+        var hasIncompleteWork: Bool
+
+        /// Whether there are no pending records or unfinished actions to re-plan.
+        var isSettled: Bool { !hasIncompleteWork && records.isEmpty }
+    }
+
+    /// Summary of one item's pull used to prune its cached peer index.
+    private struct PullOutcome {
+        var hadIncompleteAction = false
+        var hasDeferredRecords = false
     }
 
     /// What the other Macs have of an item awaiting a ``JoinChoice``.
@@ -752,7 +1024,9 @@ public actor SyncEngine {
 
         /// How many components the path has. Directories are created
         /// shallowest first and deleted deepest first.
-        var depth: Int { remote.path.split(separator: "/").count }
+        var depth: Int {
+            remote.path.isEmpty ? 0 : remote.path.utf8.count(where: { $0 == 0x2F }) + 1
+        }
     }
 
     /// What applying one ``Action`` did.
@@ -768,72 +1042,95 @@ public actor SyncEngine {
         case recorded
     }
 
-    /// Pulls `item` from `peer`, whose index of it is `records`, adding
+    /// Pulls `item` from `peer`, whose pending records are `records`, adding
     /// what it did to `report`. Downloads go to a staging folder and are
     /// checked against the record's hash before they're placed. Whatever
     /// was applied is saved and announced even when the peer goes away
     /// partway through.
-    private func pull(_ item: SyncItem, records: [FileRecord], from peer: some SyncPeer, into report: inout SyncReport) async throws {
-        let actions = plan(item, remote: records)
-        guard !actions.isEmpty else { return }
+    private func pull(
+        _ item: SyncItem,
+        records: [String: FileRecord],
+        from peer: some SyncPeer,
+        into report: inout SyncReport,
+        markActive: () -> Void
+    ) async throws -> PullOutcome {
+        let (actions, hasDeferred) = plan(item, remote: records)
+        var outcome = PullOutcome(hasDeferredRecords: hasDeferred)
+        guard !actions.isEmpty else { return outcome }
+        markActive()
         let changedBefore = report
 
         var staging: URL?
-        defer {
-            if let staging { try? FileManager.default.removeItem(at: staging) }
-            if dirtyIndexes.contains(item.id) {
-                flush(item.id)
-                observer?(.filesChanged(itemID: item.id))
-            }
-        }
-        for action in actions {
-            try Task.checkCancellation()
-            var download: URL?
-            if action.kind == .download {
-                guard Self.hasNoLinks(below: url(for: item), to: fileURL(in: item, path: action.remote.path), includingTarget: true) else {
-                    Self.log.error("Not downloading \(action.remote.path, privacy: .private): a symbolic link is in the way")
-                    report.failed += 1
-                    continue
-                }
-                do {
-                    let directory = try staging ?? stagingDirectory(for: item)
-                    staging = directory
-                    let destination = directory.appending(path: UUID().uuidString)
-                    try await peer.download(itemID: item.id, path: action.remote.path, to: destination)
-                    let hash = try await Self.onIOQueue { try FileScanner.hash(of: destination) }
-                    guard hash == action.remote.hash else {
-                        // The file changed on the peer mid-download; the
-                        // peer's next index has the new version.
+        var caughtError: (any Error)?
+        do {
+            for action in actions {
+                try Task.checkCancellation()
+                var download: URL?
+                if action.kind == .download {
+                    guard Self.hasNoLinks(below: url(for: item), to: fileURL(in: item, path: action.remote.path), includingTarget: true) else {
+                        Self.log.error("Not downloading \(action.remote.path, privacy: .private): a symbolic link is in the way")
                         report.failed += 1
+                        outcome.hadIncompleteAction = true
                         continue
                     }
-                    download = destination
+                    do {
+                        let directory = try staging ?? stagingDirectory(for: item)
+                        staging = directory
+                        let destination = directory.appending(path: UUID().uuidString)
+                        try await peer.download(itemID: item.id, path: action.remote.path, to: destination)
+                        let hash = try await Self.onIOQueue { try FileScanner.hash(of: destination) }
+                        guard hash == action.remote.hash else {
+                            // The file changed on the peer mid-download; the
+                            // peer's next index has the new version.
+                            report.failed += 1
+                            outcome.hadIncompleteAction = true
+                            continue
+                        }
+                        download = destination
+                    } catch {
+                        if Self.isConnectionFailure(error) { throw error }
+                        Self.log.error("Couldn't download \(action.remote.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                        report.failed += 1
+                        outcome.hadIncompleteAction = true
+                        continue
+                    }
+                }
+                do {
+                    switch try apply(action, to: item, download: download) {
+                    case .skipped, .keptDirectory:
+                        outcome.hadIncompleteAction = true
+                    case .recorded:
+                        break
+                    case .done:
+                        switch action.kind {
+                        case .download: report.downloaded += 1
+                        case .deleteFile, .deleteDirectory: report.deleted += 1
+                        case .createDirectory, .adopt: break
+                        }
+                        if action.replacesConflictingFile {
+                            report.conflicts += 1
+                            Self.log.notice("\(action.remote.path, privacy: .private) changed here and on another Mac; this Mac's copy went to the Trash")
+                        }
+                    }
                 } catch {
-                    if Self.isConnectionFailure(error) { throw error }
-                    Self.log.error("Couldn't download \(action.remote.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                    Self.log.error("Couldn't apply \(action.remote.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
                     report.failed += 1
-                    continue
+                    outcome.hadIncompleteAction = true
                 }
             }
-            do {
-                switch try apply(action, to: item, download: download) {
-                case .skipped, .keptDirectory, .recorded:
-                    break
-                case .done:
-                    switch action.kind {
-                    case .download: report.downloaded += 1
-                    case .deleteFile, .deleteDirectory: report.deleted += 1
-                    case .createDirectory, .adopt: break
-                    }
-                    if action.replacesConflictingFile {
-                        report.conflicts += 1
-                        Self.log.notice("\(action.remote.path, privacy: .private) changed here and on another Mac; this Mac's copy went to the Trash")
-                    }
-                }
-            } catch {
-                Self.log.error("Couldn't apply \(action.remote.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
-                report.failed += 1
-            }
+        } catch {
+            caughtError = error
+        }
+
+        if let staging {
+            try? FileManager.default.removeItem(at: staging)
+        }
+        if dirtyIndexes.contains(item.id) {
+            await flushAsync(item.id)
+            observer?(.filesChanged(itemID: item.id))
+        }
+        if let caughtError {
+            throw caughtError
         }
         if report != changedBefore {
             let downloaded = report.downloaded - changedBefore.downloaded
@@ -842,6 +1139,7 @@ public actor SyncEngine {
             let failed = report.failed - changedBefore.failed
             Self.log.info("Pulled \(item.id, privacy: .private): \(downloaded) downloaded, \(deleted) deleted, \(conflicts) conflicts, \(failed) failed")
         }
+        return outcome
     }
 
     /// The changes that bring `item` up to date with a peer's `remote`
@@ -851,14 +1149,23 @@ public actor SyncEngine {
     /// then has seen both versions, so the peer takes it as is. Records
     /// with impossible paths, sizes, versions, or timestamps are ignored,
     /// as are tombstones this Mac has already pruned or would prune.
-    private func plan(_ item: SyncItem, remote: [FileRecord]) -> [Action] {
+    private func plan(_ item: SyncItem, remote: [String: FileRecord]) -> (actions: [Action], hasDeferredRecords: Bool) {
         let local = indexes[item.id] ?? [:]
         let now = Date().syncTimestamp
         var actions: [Action] = []
-        for record in Self.admissible(remote, in: item) {
+        var hasDeferredRecords = false
+        for record in remote.values {
+            guard Self.isSafe(path: record.path, in: item) else { continue }
             let current = local[record.path]
-            let isExpired = record.isDeleted && now - record.changed >= FileScanner.tombstoneLifetime
-            if isExpired, current?.isDeleted != false { continue }
+            switch Self.disposition(of: record, against: current, now: now) {
+            case .drop:
+                continue
+            case .deferUntilClockAdvances:
+                hasDeferredRecords = true
+                continue
+            case .evaluate:
+                break
+            }
             var incoming = record
             var isConflict = false
             if let current {
@@ -889,10 +1196,11 @@ public actor SyncEngine {
             }
             actions.append(Action(kind: kind, remote: incoming, expected: current, replacesConflictingFile: isConflict))
         }
-        return actions.sorted { lhs, rhs in
+        actions.sort { lhs, rhs in
             if lhs.kind != rhs.kind { return lhs.kind < rhs.kind }
             return lhs.kind == .deleteDirectory ? lhs.depth > rhs.depth : lhs.depth < rhs.depth
         }
+        return (actions, hasDeferredRecords)
     }
 
     /// Makes one planned change on disk and in the index. Changes nothing
@@ -992,13 +1300,32 @@ public actor SyncEngine {
 
     // MARK: - Helpers
 
-    /// Writes `itemID`'s index to disk if it changed.
+    /// Writes `itemID`'s index to disk synchronously on ``saveQueue`` if it
+    /// changed, serialized behind any earlier ``flushAsync(_:)`` writes.
     private func flush(_ itemID: String) {
         guard dirtyIndexes.remove(itemID) != nil, let index = indexes[itemID] else { return }
-        do {
-            try store.save(index: index, itemID: itemID)
-        } catch {
-            Self.log.error("Couldn't save the index of \(itemID, privacy: .private): \(error.localizedDescription, privacy: .public)")
+        Self.saveQueue.sync {
+            do {
+                try store.save(index: index, itemID: itemID)
+            } catch {
+                Self.log.error("Couldn't save the index of \(itemID, privacy: .private): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    /// Writes `itemID`'s index to disk on ``saveQueue`` off the actor if it changed.
+    private func flushAsync(_ itemID: String) async {
+        guard dirtyIndexes.remove(itemID) != nil, let index = indexes[itemID] else { return }
+        let store = store
+        await withCheckedContinuation { continuation in
+            Self.saveQueue.async {
+                do {
+                    try store.save(index: index, itemID: itemID)
+                } catch {
+                    Self.log.error("Couldn't save the index of \(itemID, privacy: .private): \(error.localizedDescription, privacy: .public)")
+                }
+                continuation.resume()
+            }
         }
     }
 
@@ -1026,9 +1353,17 @@ public actor SyncEngine {
     /// file, otherwise a relative path with no `..`, `.`, or ignored names.
     static func isSafe(path: String, in item: SyncItem) -> Bool {
         if item.kind == .file { return path.isEmpty }
-        let components = path.split(separator: "/", omittingEmptySubsequences: false)
-        return !path.isEmpty && !hasControlCharacters(path) && components.allSatisfy { component in
-            !component.isEmpty && component != "." && component != ".." && !FileScanner.isIgnored(String(component))
+        guard !path.isEmpty, !hasControlCharacters(path) else { return false }
+        var start = path.startIndex
+        while true {
+            let slash = path[start...].firstIndex(of: "/")
+            let end = slash ?? path.endIndex
+            let component = path[start..<end]
+            if component.isEmpty || component == "." || component == ".." || FileScanner.isIgnored(component) {
+                return false
+            }
+            guard let slash else { return true }
+            start = path.index(after: slash)
         }
     }
 
@@ -1048,22 +1383,29 @@ public actor SyncEngine {
     /// indexed under this spelling is taken as is, so a pull's usual
     /// actions don't search the index.
     private static func caseClash(for path: String, in index: [String: FileRecord], ancestorsOnly: Bool = false) -> Bool {
-        let components = path.split(separator: "/")
-        let count = ancestorsOnly ? components.count - 1 : components.count
-        guard count > 0 else { return false }
-        return (1...count).contains { length in
-            let prefix = components.prefix(length).joined(separator: "/")
-            if let record = index[prefix], !record.isDeleted, length < components.count { return false }
-            return index.contains { entry in
-                entry.key != prefix && !entry.value.isDeleted && entry.key.caseInsensitiveCompare(prefix) == .orderedSame
+        guard !path.isEmpty else { return false }
+        var cursor = path.startIndex
+        while let slash = path[cursor...].firstIndex(of: "/") {
+            let prefix = String(path[..<slash])
+            if let record = index[prefix], !record.isDeleted {
+                cursor = path.index(after: slash)
+                continue
             }
+            if index.contains(where: { $0.key != prefix && !$0.value.isDeleted && $0.key.caseInsensitiveCompare(prefix) == .orderedSame }) {
+                return true
+            }
+            cursor = path.index(after: slash)
+        }
+        guard !ancestorsOnly else { return false }
+        return index.contains { entry in
+            entry.key != path && !entry.value.isDeleted && entry.key.caseInsensitiveCompare(path) == .orderedSame
         }
     }
 
     /// Whether `path` contains a control character. Some file APIs cut a
     /// path at a NUL and others don't, so one name could stand for two.
     private static func hasControlCharacters(_ path: String) -> Bool {
-        path.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t" }
+        path.unicodeScalars.contains { isControlCharacter($0) && $0 != "\n" && $0 != "\t" }
     }
 
     /// How far ahead of this Mac's clock a peer's timestamps — item-list
@@ -1166,14 +1508,14 @@ public actor SyncEngine {
     }
 
     /// Runs blocking file-system work on the engine's queue.
-    private static func onIOQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    static func onIOQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             ioQueue.async { continuation.resume(with: Result { try work() }) }
         }
     }
 
     /// Like ``onIOQueue(_:)`` for work that can't fail.
-    private static func onIOQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    static func onIOQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             ioQueue.async { continuation.resume(returning: work()) }
         }

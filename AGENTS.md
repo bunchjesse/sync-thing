@@ -26,7 +26,8 @@ the Macs on one Apple Account. See `README.md` for the design.
   - `SyncStore` — JSON state under Application Support.
   - `SyncServer` / `HTTPSyncPeer` — the loopback HTTP API (`/v1/…`) and its
     client.
-  - `FileWatcher` — FSEvents.
+  - `FileWatcher` — FSEvents for folders, and non-recursive kqueue vnode
+    watchers for single-file items.
   - `SyncController` — wires the engine to DeviceTunnel's `CircleOfTrust` and
     publishes UI state: the sync switches
     (`setSyncingEnabled(_:peerID:)`, `setSyncingEnabled(_:)`) and Remove from
@@ -74,8 +75,9 @@ the Macs on one Apple Account. See `README.md` for the design.
 - A Mac's own changes only move its `macID` counter in a `VersionVector`. In a
   conflict only the losing Mac changes anything: it trashes its copy and takes
   the winner's record with both vectors merged. The winner never merges.
-- Plan a pull against the peer's whole index as last pulled, not just the
-  changes in the latest batch, so paths that didn't sync are tried again.
+- Retain every peer record not yet converged with this Mac (including pending
+  downloads, unmerged concurrent records, and held items) and re-plan whenever
+  the last pull had incomplete work, so paths that didn't sync are tried again.
   Every change to an index goes through `commit(_:for:changing:)`, which
   numbers it for peers; a path leaving the index starts a new one.
 - Compare and name paths by `SyncLocations.realPath`/`portablePath`, which

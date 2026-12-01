@@ -113,7 +113,7 @@ public final class SyncController {
         public var connection: Connection
         /// Whether its sync switch is on.
         public var isSyncingEnabled: Bool
-        /// Whether a pull from it is under way.
+        /// Whether a pull from it is currently applying or downloading changes.
         public var isSyncing: Bool
         /// When the last pull that reached it finished.
         public var lastSynced: Date?
@@ -172,7 +172,7 @@ public final class SyncController {
     /// How often every connected Mac is pulled from, in case a change
     /// announcement was missed, and the switches are read again.
     static let pullInterval: Duration = .seconds(60)
-    /// How often every item is rescanned, in case FSEvents missed a change.
+    /// How often every item is rescanned, in case the file watcher missed a change.
     static let rescanInterval: Duration = .seconds(600)
     /// How often the registry is re-read for Macs that joined or left. It's
     /// also read at launch, on wake, and when a Mac it doesn't list yet says
@@ -215,8 +215,17 @@ public final class SyncController {
     @ObservationIgnored private var pendingAnnounce: Task<Void, Never>?
     @ObservationIgnored private var pendingAddressPublish: Task<Void, Never>?
     @ObservationIgnored private var lastAnnouncedRefresh: ContinuousClock.Instant?
+    /// Snapshot of an item handed to ``FileWatcher``, cached so ``refreshItems()``
+    /// only re-arms the watcher when the watched item set changes.
+    private struct WatchedItem: Equatable {
+        let id: String
+        let url: URL
+        let isFile: Bool
+    }
+
     @ObservationIgnored private var isRefreshingItems = false
     @ObservationIgnored private var needsItemsRefresh = false
+    @ObservationIgnored private var watchedItems: [WatchedItem]?
     @ObservationIgnored private var isStarted = false
     @ObservationIgnored private var hasReadCircle = false
     @ObservationIgnored private var refreshGeneration = 0
@@ -352,6 +361,7 @@ public final class SyncController {
         server?.stop()
         await node?.close()
         watcher = nil
+        watchedItems = nil
         server = nil
         node = nil
         circle = nil
@@ -465,7 +475,7 @@ public final class SyncController {
                 await hostService?.disconnect(endpointID: endpointID)
             }
         }
-        await applyCircle()
+        await applyCircle(forceEnforce: true)
     }
 
     /// Removes `peerID` from the account's list, for a Mac that's sold or
@@ -488,34 +498,43 @@ public final class SyncController {
     }
 
     /// Re-reads the switches in one Keychain query, updates UI state and relay
-    /// registration, and has the host service and every link act on them.
-    private func applyCircle() async {
+    /// registration, and has the host service and every link act on them when
+    /// a switch changed, `forceEnforce` is set, or the read failed.
+    private func applyCircle(forceEnforce: Bool = false) async {
         guard let circle else { return }
         refreshGeneration += 1
         let generation = refreshGeneration
+        let shouldEnforce: Bool
         do {
             let excluded = try await circle.readExcludedIDs()
             guard generation == refreshGeneration else { return }
-            updateExcludedIDs(excluded)
+            let changed = updateExcludedIDs(excluded)
+            shouldEnforce = forceEnforce || changed
         } catch {
             Self.log.error("Couldn't read the sync switches: \(error.localizedDescription, privacy: .public)")
+            shouldEnforce = true
         }
         publishPeers()
-        await enforceCircleOnComponents()
+        if shouldEnforce {
+            await enforceCircleOnComponents()
+        }
     }
 
     /// Adopts `excluded` and updates hosted relay registration if this Mac's
-    /// own switch changed.
-    private func updateExcludedIDs(_ excluded: Set<String>) {
-        if excluded != excludedIDs {
+    /// own switch changed. Returns whether the excluded set changed.
+    @discardableResult
+    private func updateExcludedIDs(_ excluded: Set<String>) -> Bool {
+        let changed = excluded != excludedIDs
+        if changed {
             excludedIDs = excluded
         }
-        guard let identity else { return }
+        guard let identity else { return changed }
         let enabled = !excludedIDs.contains(identity.endpointID)
         if enabled != isSyncingEnabled {
             isSyncingEnabled = enabled
             syncHostedRelay()
         }
+        return changed
     }
 
     /// Has the host service and every peer link re-evaluate the circle.
@@ -562,6 +581,7 @@ public final class SyncController {
         for (id, session) in sessions where !ids.contains(id) {
             session.stop()
             sessions[id] = nil
+            await engine.forgetPeer(id)
         }
         for record in hosts {
             if let session = sessions[record.endpointID] {
@@ -615,7 +635,7 @@ public final class SyncController {
         }
     }
 
-    /// Rescans the items FSEvents says changed.
+    /// Rescans the items the file watcher says changed.
     private func rescan(_ itemIDs: Set<String>) async {
         guard let engine else { return }
         for itemID in itemIDs {
@@ -655,29 +675,21 @@ public final class SyncController {
         repeat {
             needsItemsRefresh = false
             guard let engine else { return }
-            var states: [ItemState] = []
-            for item in await engine.activeItems() {
-                states.append(ItemState(
-                    id: item.id,
-                    kind: item.kind,
-                    url: engine.url(for: item),
-                    isMissing: await engine.isMissing(item.id),
-                    fileCount: await engine.fileCount(item.id),
-                    isAwaitingChoice: await engine.isAwaitingChoice(item.id)
-                ))
+            let snapshot = await engine.uiSnapshot(recentFileLimit: Self.recentFileLimit)
+            if snapshot.items != items {
+                items = snapshot.items
             }
-            if states != items {
-                items = states
+            if snapshot.joinQuestion != joinQuestion {
+                joinQuestion = snapshot.joinQuestion
             }
-            let question = await engine.joinQuestion()
-            if question != joinQuestion {
-                joinQuestion = question
+            if snapshot.recentFiles != recentFiles {
+                recentFiles = snapshot.recentFiles
             }
-            let recent = await engine.recentFiles(limit: Self.recentFileLimit)
-            if recent != recentFiles {
-                recentFiles = recent
+            let nextWatched = snapshot.items.map { WatchedItem(id: $0.id, url: $0.url, isFile: $0.kind == .file) }
+            if nextWatched != watchedItems {
+                watchedItems = nextWatched
+                watcher?.watch(nextWatched.map { (id: $0.id, url: $0.url, isFile: $0.isFile) })
             }
-            watcher?.watch(states.map { (id: $0.id, url: $0.url, isFile: $0.kind == .file) })
         } while needsItemsRefresh
     }
 
@@ -799,6 +811,7 @@ final class PeerSession {
     private let pulls: AsyncStream<Void>
     private let pullRequests: AsyncStream<Void>.Continuation
     private var loop: Task<Void, Never>?
+    private var pullGeneration = 0
 
     /// Creates a session with the Mac `record` describes, linking to it
     /// over `node` while both Macs are in `circle`. `onChange` follows
@@ -900,10 +913,23 @@ final class PeerSession {
 
     private func pull() async {
         guard let peer else { return }
-        state.isSyncing = true
-        onChange()
+        pullGeneration += 1
+        let generation = pullGeneration
+        defer {
+            pullGeneration += 1
+            if state.isSyncing {
+                state.isSyncing = false
+            }
+            onChange()
+        }
         do {
-            let report = try await engine.pull(from: peer)
+            let report = try await engine.pull(from: peer) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.pullGeneration == generation, !self.state.isSyncing else { return }
+                    self.state.isSyncing = true
+                    self.onChange()
+                }
+            }
             state.lastSynced = .now
             state.lastError = report.failed == 0 ? nil : "\(report.failed) \(report.failed == 1 ? "file" : "files") couldn’t sync; retrying."
         } catch is CancellationError {
@@ -911,7 +937,5 @@ final class PeerSession {
             Self.log.info("Couldn't pull from \(self.state.name, privacy: .private): \(error.localizedDescription, privacy: .public)")
             state.lastError = error.localizedDescription
         }
-        state.isSyncing = false
-        onChange()
     }
 }

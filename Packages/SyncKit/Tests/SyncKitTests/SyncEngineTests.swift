@@ -572,4 +572,64 @@ struct SyncEngineTests {
         #expect(await studio.engine.fileCount("~/Notes") == 2)
         #expect(await studio.engine.recentFiles(limit: 10) == [RecentFile(url: studio.url("Notes/plain.txt"), changed: plain)])
     }
+
+    /// `pull(from:onActivity:)` stays quiet when a peer has nothing new to
+    /// transfer and invokes the callback when work happens.
+    @Test func pullActivityOnlyFiresWhenWorkHappens() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let studio = try TestMac(named: "studio", in: directory)
+        let laptop = try TestMac(named: "laptop", in: directory)
+        try studio.write("hello", to: "Notes/a.txt")
+        try await studio.engine.addItem(at: studio.url("Notes"))
+
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            func reset() { lock.withLock { value = false } }
+            var isSet: Bool { lock.withLock { value } }
+        }
+        let flag = Flag()
+
+        let peer = EnginePeer(engine: studio.engine)
+        let first = try await laptop.engine.pull(from: peer) { flag.set() }
+        #expect(first.downloaded == 1)
+        #expect(flag.isSet)
+
+        flag.reset()
+        let idle = try await laptop.engine.pull(from: peer) { flag.set() }
+        #expect(idle == SyncReport())
+        #expect(!flag.isSet)
+    }
+
+    /// `recentFiles(limit:)` still returns the full requested count when many
+    /// of the newest indexed files live behind a symbolic link.
+    @Test func recentFilesSkipsManySymlinkedCandidatesAndFillsLimit() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let studio = try TestMac(named: "studio", in: directory)
+        let oldest = ago(400)
+        let middle = ago(300)
+        let newer = ago(200)
+        try studio.write("oldest", to: "Notes/oldest.txt", modified: oldest)
+        try studio.write("middle", to: "Notes/middle.txt", modified: middle)
+        try studio.write("newer", to: "Notes/newer.txt", modified: newer)
+        for index in 0..<12 {
+            let time = ago(100 - Double(index))
+            try studio.write("linked-\(index)", to: "Notes/Sub/linked-\(index).txt", modified: time)
+            try studio.write("elsewhere-\(index)", to: "Elsewhere/linked-\(index).txt", modified: time)
+        }
+        try await studio.engine.addItem(at: studio.url("Notes"))
+
+        try FileManager.default.removeItem(at: studio.url("Notes/Sub"))
+        try FileManager.default.createSymbolicLink(at: studio.url("Notes/Sub"), withDestinationURL: studio.url("Elsewhere"))
+        await studio.engine.rescanAll()
+
+        let topTwo = await studio.engine.recentFiles(limit: 2)
+        #expect(topTwo == [
+            RecentFile(url: studio.url("Notes/newer.txt"), changed: newer),
+            RecentFile(url: studio.url("Notes/middle.txt"), changed: middle),
+        ])
+    }
 }

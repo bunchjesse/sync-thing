@@ -68,7 +68,7 @@ struct SafetyCheckTests {
         ("~/Notes", true), ("/Volumes/Data/Photos", true), ("~/.zshrc", true),
         ("~", false), ("/", false), ("~/", false), ("~user/Notes", false), ("~/a//b", false),
         ("~/a/", false), ("~/./a", false), ("~/a/../b", false), ("", false), ("Notes", false),
-        ("~/a\u{0}b", false), ("~/a\u{7}", false),
+        ("~/a\u{0}b", false), ("~/a\u{7}", false), ("~/a\u{202E}b", false), ("~/a\u{200B}b", false),
     ])
     func itemIDs(id: String, isSafe: Bool) {
         #expect(SyncEngine.isSafeItemID(id) == isSafe)
@@ -81,6 +81,7 @@ struct SafetyCheckTests {
         ("a.txt", true), ("Sub/a.txt", true), ("new\nline.txt", true), ("tab\t.txt", true),
         ("", false), ("/a", false), ("a/", false), ("a//b", false), ("./a", false), ("../a", false),
         ("Sub/.DS_Store", false), ("victim\u{0}", false), ("a\u{1b}b", false),
+        ("a\u{202E}b.txt", false), ("a\u{200B}b.txt", false),
     ])
     func paths(path: String, isSafe: Bool) {
         #expect(SyncEngine.isSafe(path: path, in: SyncItem(id: "~/Notes", kind: .folder, version: 1)) == isSafe)
@@ -324,6 +325,27 @@ struct FileRecordTests {
 
         #expect(try JSONDecoder().decode(FileRecord.self, from: data) == record)
         #expect(object["version"] as? [String: Int] == ["studio": 3, "laptop": 7])
+    }
+
+    /// Compact 64-character SHA-256 hex hashes round-trip through `hash` and
+    /// JSON identically to their string form and break concurrent ties in
+    /// lexicographic order.
+    @Test func sha256HashRoundTripsAndBreaksTiesLexicographically() throws {
+        let low = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0"
+        let high = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let a = record(["studio": 1], changed: 10, hash: low)
+        let b = record(["laptop": 1], changed: 10, hash: high)
+
+        #expect(a.hash == low)
+        #expect(b.hash == high)
+        #expect(b.supersedes(a))
+        #expect(!a.supersedes(b))
+        #expect(!a.hasSameContent(as: b))
+
+        let encoded = try JSONEncoder().encode(a)
+        let decoded = try JSONDecoder().decode(FileRecord.self, from: encoded)
+        #expect(decoded == a)
+        #expect(decoded.hash == low)
     }
 }
 

@@ -30,8 +30,8 @@ enum FileScanner {
     static let tombstoneLifetime: SyncTimestamp = 456 * 24 * 60 * 60 * 1000
 
     /// Whether `name` is never synced.
-    static func isIgnored(_ name: String) -> Bool {
-        ignoredNames.contains(name)
+    static func isIgnored(_ name: some StringProtocol) -> Bool {
+        name.utf8.first == UInt8(ascii: ".") && ignoredNames.contains(String(name))
     }
 
     /// Scans `root`, an item of `kind`, against its `previous` records.
@@ -52,29 +52,39 @@ enum FileScanner {
         now: SyncTimestamp
     ) -> Outcome {
         var found: [String: FileRecord] = [:]
+        found.reserveCapacity(previous.count)
         var unknown: [String] = []
         switch kind {
         case .folder:
-            guard isDirectory(root), (try? FileManager.default.contentsOfDirectory(atPath: root.path(percentEncoded: false))) != nil else {
+            guard isDirectory(root),
+                  let rootEntries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: scanKeysArray, options: []) else {
                 return .rootMissing
             }
-            var pending: [String] = [""]
-            while let directory = pending.popLast() {
-                let directoryURL = directory.isEmpty ? root : root.appending(path: directory, directoryHint: .isDirectory)
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: directoryURL.path(percentEncoded: false)) else {
-                    unknown.append(directory)
-                    continue
+            var pending: [(path: String, entries: [URL]?)] = [("", rootEntries)]
+            while let current = pending.popLast() {
+                let directory = current.path
+                let entries: [URL]
+                if let prefetched = current.entries {
+                    entries = prefetched
+                } else {
+                    let directoryURL = root.appending(path: directory, directoryHint: .isDirectory)
+                    guard let listed = try? FileManager.default.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: scanKeysArray, options: []) else {
+                        unknown.append(directory)
+                        continue
+                    }
+                    entries = listed
                 }
-                for name in names where !isIgnored(name) {
-                    let path = directory.isEmpty ? name : directory + "/" + name
-                    let url = root.appending(path: path)
+                for url in entries {
+                    let name = url.lastPathComponent
+                    guard !isIgnored(name) else { continue }
+                    let path = directory.isEmpty ? name : "\(directory)/\(name)"
                     guard let values = try? url.resourceValues(forKeys: scanKeys), values.isSymbolicLink != true else {
                         unknown.append(path)
                         continue
                     }
                     if values.isDirectory == true {
-                        found[path] = directoryRecord(path: path, url: url, previous: previous[path], mac: mac, now: now)
-                        pending.append(path)
+                        found[path] = directoryRecord(path: path, values: values, previous: previous[path], mac: mac, now: now)
+                        pending.append((path, nil))
                     } else if values.isRegularFile == true {
                         guard let record = fileRecord(path: path, url: url, values: values, previous: previous[path], mac: mac, now: now) else {
                             unknown.append(path)
@@ -103,7 +113,7 @@ enum FileScanner {
         }
 
         for (path, record) in previous where found[path] == nil {
-            if unknown.contains(where: { isSameOrInside(path, $0) }) {
+            if !unknown.isEmpty && unknown.contains(where: { isSameOrInside(path, $0) }) {
                 found[path] = record
             } else if !record.isDeleted {
                 found[path] = record.deleted(as: record.version.incremented(for: mac, now: now), at: now)
@@ -114,12 +124,9 @@ enum FileScanner {
         return .scanned(found)
     }
 
-    private static let scanKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-
-    /// The modification time of whatever is at `url`, or nil when nothing is.
-    private static func modificationTime(of url: URL) -> SyncTimestamp? {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.syncTimestamp
-    }
+    /// Resource keys prefetched during directory listings.
+    private static let scanKeysArray: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+    private static let scanKeys: Set<URLResourceKey> = Set(scanKeysArray)
 
     /// `timestamp` as a change time found by `now`: never before 1970 or
     /// after `now`.
@@ -129,7 +136,7 @@ enum FileScanner {
 
     /// Whether `path` is `ancestor` or inside it; the empty path is the root.
     private static func isSameOrInside(_ path: String, _ ancestor: String) -> Bool {
-        ancestor.isEmpty || path == ancestor || path.hasPrefix(ancestor + "/")
+        ancestor.isEmpty || path == ancestor || (path.hasPrefix(ancestor) && path.utf8.dropFirst(ancestor.utf8.count).first == 0x2F)
     }
 
     /// The SHA-256 of the file at `url` as lowercase hex, read in chunks so a
@@ -141,7 +148,7 @@ enum FileScanner {
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
             hasher.update(data: chunk)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return lowercaseHex(hasher.finalize())
     }
 
     /// Whether `url` is a directory, following a symbolic link at the root.
@@ -172,13 +179,13 @@ enum FileScanner {
         return FileRecord(path: path, kind: .file, version: version, changed: changeTime(modified, cappedAt: now), size: size, modified: modified, hash: hash)
     }
 
-    /// The record for the directory at `url`: the previous one while the
+    /// The record for the directory at `path`: the previous one while the
     /// directory stays, otherwise a new version by `mac`.
-    private static func directoryRecord(path: String, url: URL, previous: FileRecord?, mac: String, now: SyncTimestamp) -> FileRecord {
+    private static func directoryRecord(path: String, values: URLResourceValues, previous: FileRecord?, mac: String, now: SyncTimestamp) -> FileRecord {
         if let previous, !previous.isDeleted, previous.kind == .directory {
             return previous
         }
-        let modified = modificationTime(of: url) ?? now
+        let modified = values.contentModificationDate?.syncTimestamp ?? now
         let version = (previous?.version ?? VersionVector()).incremented(for: mac, now: now)
         return FileRecord(path: path, kind: .directory, version: version, changed: changeTime(modified, cappedAt: now), modified: modified)
     }
